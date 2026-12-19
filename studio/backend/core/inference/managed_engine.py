@@ -230,6 +230,8 @@ def validate_load(engine: str, request) -> list[int]:
     if not gpu_ids:
         raise ValueError("Unsloth has no GPU it can assign to this engine.")
     server = SERVER_ENGINES.get(engine)
+    if server is not None and server.single_gpu and len(gpu_ids) > 1:
+        raise ValueError(f"{server.name} runs on one GPU. Select a single GPU.")
     if server is not None and server.sets_device_mask and profile(engine)["platform"] == "rocm":
         # Before the support checks below, so they read the card the engine will run on.
         usable = _windows_rows_matching_hip()

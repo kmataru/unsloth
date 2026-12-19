@@ -59,6 +59,7 @@ class ServerEngine:
     # The engine sets its own CUDA/HIP_VISIBLE_DEVICES from card numbers, so Studio sets no mask.
     sets_device_mask = False
     picks_context = False
+    single_gpu = False
 
     def digest(self) -> str:
         return hashlib.sha256(f"{self.id}:{self.version}".encode()).hexdigest()
@@ -72,6 +73,10 @@ class ServerEngine:
         return None
 
     def install_reason(self) -> Optional[str]:
+        return None
+
+    def nvidia_support_reason(self, rows: list) -> Optional[str]:
+        """Report recipe-specific requirements after the NVIDIA driver probe."""
         return None
 
     def install(

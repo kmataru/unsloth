@@ -195,6 +195,57 @@ def test_an_engine_serves_authenticated_chat_and_releases_its_resources(running)
     assert process.poll() is not None and not workdir.exists() and not engine.alive()
 
 
+def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tmp_path, launch_env):
+    from core.inference import engine_registry, managed_engine
+
+    system = engine_install.platform.system()
+    if system not in ("Linux", "Windows") or engine_install.platform.machine() not in ("x86_64", "AMD64"):
+        pytest.skip("This recipe supports Linux and Windows x86-64.")
+    registry = tmp_path / "engines.yaml"
+    registry.write_text(
+        'schema_version: 1\nengines:\n'
+        '  - id: registry-engine\n'
+        '    name: Registry Engine\n'
+        '    version: "0.8.0"\n'
+        '    recipe:\n'
+        '      kind: seppia\n'
+        '      compute_capabilities: ["8.6"]\n'
+        '      archives:\n'
+        f'        - system: {system}\n'
+        '          cuda: cu134\n'
+        '          min_driver: 580\n'
+        f'          sha256: {"f" * 64}\n',
+        encoding = "utf-8",
+    )
+    engines = engine_registry.load_registry(engine_registry.LocalRegistrySource(registry), set())
+    registered = engines["registry-engine"]
+    monkeypatch.setitem(engine_specs.SERVER_ENGINES, registered.id, registered)
+    monkeypatch.setitem(engine_install.ENGINE_NAMES, registered.id, registered.name)
+    # Keep the real registry entry and readiness check while substituting the server executable.
+    monkeypatch.setattr(registered, "install", fake.install)
+    monkeypatch.setattr(registered, "command", fake.command)
+    monkeypatch.setattr(managed_engine, "resolve_requested_gpu_ids", lambda ids: ids or [0])
+    monkeypatch.setattr(managed_engine, "_child_cuda_mask", lambda ids: "0")
+
+    assert registered.id in engine_specs.managed_engine_ids()
+    assert engine_install.status(registered.id)["name"] == "Registry Engine"
+    assert _install(registered.id)["state"] == "success"
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}", encoding = "utf-8")
+    engine = managed_engine.ManagedEngine(registered.id)
+    try:
+        engine.start("org/model", 4096, [0], launch_env, model_path = str(model))
+        process, workdir = engine.process, engine._workdir
+        chunks = engine.generate(messages = [{"role": "user", "content": "hi"}])
+        assert "".join(chunks) == "Hello from the fake engine."
+    finally:
+        engine.stop()
+    assert process.poll() is not None
+    assert not workdir.exists()
+    engine_install.remove(registered.id)
+
+
 def test_a_start_waits_for_the_engine_to_report_ready(fake, monkeypatch, tmp_path, launch_env):
     from core.inference import managed_engine
 

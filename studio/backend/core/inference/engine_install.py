@@ -26,12 +26,14 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 PRECISIONS = ("auto", "bf16", "fp16", "int4", "int8", "fp8")
+from .engine_registry import load_configured_registry
 from .engine_specs import INSTALLED_MARKER, SERVER_ENGINES, engine_names
 from .engine_strata import (
     FULL_INSTALL_REQUIRED as STRATA_FULL_INSTALL_REQUIRED,
     has_install_model_data,
 )
 
+load_configured_registry()
 ENGINE_NAMES = {"vllm": "vLLM", "sglang": "SGLang", **engine_names()}
 PROFILES = {
     "vllm": {
@@ -900,6 +902,9 @@ def support_reason(
                 return "Checking for a supported NVIDIA GPU."
             if not rows:
                 return f"{server.name} requires an NVIDIA GPU."
+            reason = server.nvidia_support_reason(rows)
+            if reason:
+                return reason
         return server.install_reason()
     if wsl_host.active():
         # WSL itself is not a prerequisite: installing the engine sets it up.
