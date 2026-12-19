@@ -1,209 +1,209 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Studio-owned install and launch operations for registry recipes."""
+"""Run declarative managed-engine recipes using Studio's process supervisor."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import platform
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from string import Template
 
+from .engine_registry import ArchiveStep, EngineEntry, RecipeCommand, RecipeVariant
 from .engine_specs import Command, Launch, ServerEngine
 
-if TYPE_CHECKING:
-    from .engine_registry import EngineEntry, FreeTokenRecipe, SeppiaArchive, SeppiaRecipe
+_VARIANT_MARKER = ".unsloth-recipe-variant"
+_ARCHITECTURES = {"amd64": "x86_64", "arm64": "aarch64"}
 
 
-def _nvidia_cards(rows):
+def _nvidia_matches(variant: RecipeVariant, rows) -> bool:
+    match = variant.match
+    if not match.requires_nvidia:
+        return True
     for row in rows:
         if len(row) != 2:
             continue
-        driver, capability = row
-        major = driver.strip().split(".", 1)[0]
-        if major.isascii() and major.isdecimal():
-            yield int(major), capability.strip()
+        driver, capability = (part.strip() for part in row)
+        major = driver.split(".", 1)[0]
+        if not major.isascii() or not major.isdecimal():
+            continue
+        if int(major) < (match.min_nvidia_driver or 0):
+            continue
+        if not match.nvidia_compute_capabilities or capability in match.nvidia_compute_capabilities:
+            return True
+    return False
 
 
-class _RegistryEngine(ServerEngine):
-    single_gpu = True
-    health_path = "/v1/models"
+def _json_field(value, path):
+    for component in path:
+        if isinstance(component, int) and isinstance(value, list) and component < len(value):
+            value = value[component]
+        elif isinstance(component, str) and isinstance(value, dict):
+            value = value.get(component)
+        else:
+            return None
+    return value
+
+
+def _command(spec: RecipeCommand, values: dict[str, str], cwd: Path) -> Command:
+    return Command(
+        [Template(arg).substitute(values) for arg in spec.argv],
+        env = {key: Template(value).substitute(values) for key, value in spec.env.items()},
+        cwd = str(cwd),
+    )
+
+
+class RecipeEngine(ServerEngine):
+    requires_recipe_match = True
 
     def __init__(self, entry: EngineEntry):
+        self._entry = entry
+        self._variants = {variant.id: variant for variant in entry.variants}
         self.id = entry.id
         self.name = entry.name
         self.version = entry.version
-        self._digest = hashlib.sha256(entry.model_dump_json(exclude = {"name"}).encode()).hexdigest()
+        self.formats = tuple(entry.formats)
+        self.single_gpu = entry.single_gpu
+        self.sets_device_mask = entry.gpu_selection == "physical"
+        self.uses_selected_gpus = entry.gpu_selection != "automatic"
+        self.picks_context = bool(entry.readiness.context_field)
+        self.health_path = entry.readiness.path
+        payload = json.dumps(entry.model_dump(mode = "json", exclude = {"name"}), sort_keys = True)
+        self._digest = hashlib.sha256(payload.encode()).hexdigest()
 
     def digest(self) -> str:
         return self._digest
 
+    def _host_variants(self, gpu_platform: str):
+        system = platform.system()
+        machine = platform.machine().lower()
+        arch = _ARCHITECTURES.get(machine, machine)
+        for variant in self._variants.values():
+            match = variant.match
+            if (
+                match.system in (None, system)
+                and match.architecture in (None, arch)
+                and match.gpu_platform in (None, gpu_platform)
+            ):
+                yield variant
+
+    def support_reason(self, gpu_platform: str) -> str | None:
+        if not any(self._host_variants(gpu_platform)):
+            return f"{self.name} has no recipe for this operating system, architecture, and GPU platform."
+        return None
+
+    def nvidia_support_reason(self, rows: list) -> str | None:
+        if not any(_nvidia_matches(variant, rows) for variant in self._host_variants("cuda")):
+            return f"No {self.name} recipe matches the NVIDIA driver and GPU compute capability."
+        return None
+
+    def _installed_variant(self, path: Path) -> RecipeVariant:
+        try:
+            variant = self._variants[(path / _VARIANT_MARKER).read_text(encoding = "utf-8").strip()]
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValueError(f"Repair {self.name} in Settings to install a current recipe.") from exc
+        return variant
+
+    def check_installed(self, info: dict, gpu_platform: str, physical_gpu_ids: list[int]) -> None:
+        from .engine_install import _driver_rows
+
+        variant = self._installed_variant(Path(info["path"]))
+        if variant not in self._host_variants(gpu_platform) or (
+            variant.match.requires_nvidia
+            and any(not _nvidia_matches(variant, _driver_rows(gpu) or ()) for gpu in physical_gpu_ids)
+        ):
+            raise ValueError(f"The installed {self.name} variant does not support this host or GPU selection.")
+
+    def _common_values(self, env_path: Path) -> dict[str, str]:
+        return {
+            "install_dir": str(env_path),
+            "python": sys.executable,
+            "version": self.version,
+            "exe_suffix": ".exe" if platform.system() == "Windows" else "",
+        }
+
+    def install(self, env_path, run, progress):
+        from .engine_install import _driver_rows, _uv_executable, gpu_platform, package_link_mode
+
+        gpu = gpu_platform()
+        rows = (_driver_rows(None) or ()) if self.uses_selected_gpus and gpu == "cuda" else ()
+        variant = next((v for v in self._host_variants(gpu) if _nvidia_matches(v, rows)), None)
+        if variant is None:
+            raise RuntimeError(f"No {self.name} install recipe matches this host.")
+
+        class InstallValues(dict):
+            def __missing__(self, key):
+                if key == "uv":
+                    executable = _uv_executable()
+                    if not executable:
+                        raise RuntimeError("uv is unavailable. Repair the Unsloth installation and retry.")
+                    return executable
+                if key == "link_mode":
+                    return package_link_mode(env_path)
+                raise KeyError(key)
+
+        values = InstallValues(self._common_values(env_path))
+        for step in variant.install:
+            if isinstance(step, ArchiveStep):
+                progress("downloading", f"Downloading {self.name} ({variant.id})")
+                run(
+                    [
+                        sys.executable,
+                        "-I",
+                        Path(__file__).with_name("engine_release_archive.py"),
+                        step.url,
+                        step.sha256,
+                        step.format,
+                        env_path,
+                    ],
+                    cwd = str(env_path),
+                )
+            else:
+                progress("installing", f"Installing {self.name} ({variant.id})")
+                command = _command(step, values, env_path)
+                run(command.argv, cwd = command.cwd, env = command.env)
+        # A variant can launch a different binary, so keep its ID with this staged install.
+        (env_path / _VARIANT_MARKER).write_text(variant.id, encoding = "utf-8")
+
+    def command(self, launch: Launch) -> Command:
+        variant = self._installed_variant(launch.env_path)
+        spec = variant.launch or self._entry.launch
+        values = {
+            **self._common_values(launch.env_path),
+            "work_dir": str(launch.workdir),
+            "host": "127.0.0.1",
+            "port": str(launch.port),
+            "model_path": launch.model_path,
+            "model_id": launch.served_name,
+            "context": str(launch.context),
+            "gpu_ids": ",".join(map(str, launch.gpu_ids)),
+            "gpu_id": str(launch.gpu_ids[0]) if launch.gpu_ids else "",
+        }
+        command = _command(spec, values, launch.workdir)
+        if spec.auth_env:
+            command.env[spec.auth_env] = launch.key
+        return command
+
     def ready(self, health, get) -> bool:
-        data = health.get("data") if isinstance(health, dict) else None
-        return isinstance(data, list) and any(
-            isinstance(model, dict) and bool(model.get("id")) for model in data
-        )
+        readiness = self._entry.readiness
+        if not readiness.ready_field:
+            return True
+        value = _json_field(health, readiness.ready_field)
+        expected = readiness.equals
+        return bool(value) if expected is None else type(value) is type(expected) and value == expected
+
+    def served_context(self, health, get) -> int:
+        value = _json_field(health, self._entry.readiness.context_field)
+        return value if type(value) is int and value > 0 else 0
 
     def check_config(self, config: dict) -> None:
         text = config.get("text_config")
         quant = config.get("quantization_config") or (
             text.get("quantization_config") if isinstance(text, dict) else None
         )
-        if isinstance(quant, dict) and quant.get("quant_method") == "bitsandbytes":
-            raise ValueError(f"{self.name} does not load BitsAndBytes checkpoints.")
-
-
-class FreeToken(_RegistryEngine):
-    formats = ("safetensors",)
-    sets_device_mask = True
-
-    def __init__(self, entry: EngineEntry, recipe: FreeTokenRecipe):
-        super().__init__(entry)
-        self._min_driver = recipe.min_driver
-
-    def nvidia_support_reason(self, rows) -> str | None:
-        if not any(driver >= self._min_driver for driver, _ in _nvidia_cards(rows)):
-            return f"{self.name} requires NVIDIA driver R{self._min_driver} or newer."
-        return None
-
-    @staticmethod
-    def _executable(env: Path) -> Path:
-        return env / "venv" / "bin" / "ft"
-
-    def install(self, env_path, run, progress):
-        from .engine_install import _uv_executable, package_link_mode
-
-        uv = _uv_executable()
-        if uv is None:
-            raise RuntimeError("uv is unavailable. Repair the Unsloth installation and retry.")
-        venv = env_path / "venv"
-        progress("creating", "Creating the FreeToken environment")
-        run([uv, "venv", "--python", "3.12", venv])
-        progress("installing", "Installing FreeToken")
-        run(
-            [
-                uv,
-                "pip",
-                "install",
-                "--link-mode",
-                package_link_mode(env_path),
-                "--python",
-                venv / "bin" / "python",
-                f"freetoken[accel]=={self.version}",
-            ]
-        )
-        progress("checking", "Checking the FreeToken executable")
-        run([self._executable(env_path), "--version"])
-
-    def command(self, launch: Launch) -> Command:
-        return Command(
-            [
-                self._executable(launch.env_path),
-                "serve",
-                "--model",
-                launch.model_path,
-                "--served-model-name",
-                launch.served_name,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                launch.port,
-                "--gpu",
-                launch.gpu_ids[0],
-                "--max-seq-len-override",
-                launch.context,
-            ],
-            env = {"FREETOKEN_API_KEY": launch.key, "FREETOKEN_HOME": str(launch.env_path)},
-            cwd = str(launch.workdir),
-        )
-
-
-class Seppia(_RegistryEngine):
-    formats = ("safetensors", "exl3", "gguf")
-
-    def __init__(self, entry: EngineEntry, recipe: SeppiaRecipe):
-        super().__init__(entry)
-        archives = recipe.archives
-        if len({(asset.system, asset.cuda) for asset in archives}) != len(archives):
-            raise ValueError(f"Duplicate platform and CUDA archive in {self.id}.")
-        if len({(asset.system, asset.min_driver) for asset in archives}) != len(archives):
-            raise ValueError(f"Ambiguous NVIDIA driver requirements in {self.id}.")
-        self.systems = tuple(dict.fromkeys(asset.system for asset in archives))
-        self._archives = tuple(sorted(archives, key = lambda asset: asset.min_driver, reverse = True))
-        self._capabilities = tuple(recipe.compute_capabilities)
-
-    def _archive(self, rows) -> SeppiaArchive | None:
-        system = platform.system()
-        drivers = [driver for driver, cap in _nvidia_cards(rows) if cap in self._capabilities]
-        return next(
-            (
-                asset
-                for asset in self._archives
-                if asset.system == system and any(driver >= asset.min_driver for driver in drivers)
-            ),
-            None,
-        )
-
-    def nvidia_support_reason(self, rows) -> str | None:
-        if self._archive(rows) is not None:
-            return None
-        capabilities = ", ".join(self._capabilities)
-        floor = min(asset.min_driver for asset in self._archives if asset.system == platform.system())
-        return (
-            f"{self.name} requires compute capability {capabilities} and "
-            f"NVIDIA driver R{floor} or newer."
-        )
-
-    @staticmethod
-    def _executable(env: Path) -> Path:
-        filename = "seppia.exe" if platform.system() == "Windows" else "seppia"
-        return env / "bin" / filename
-
-    def install(self, env_path, run, progress):
-        from .engine_install import _driver_rows
-
-        rows = _driver_rows(None) or ()
-        archive = self._archive(rows)
-        if archive is None:
-            raise RuntimeError(f"No {self.name} release archive matches this host.")
-        extension = "zip" if archive.system == "Windows" else "tar.gz"
-        asset = f"seppia-{archive.system.lower()}-x86_64-{archive.cuda}.{extension}"
-        url = f"https://github.com/sfumato-ai/seppia/releases/download/v{self.version}/{asset}"
-        progress("downloading", f"Downloading {self.name} ({archive.cuda})")
-        run(
-            [
-                sys.executable,
-                "-I",
-                Path(__file__).with_name("engine_release_archive.py"),
-                url,
-                archive.sha256,
-                env_path,
-            ]
-        )
-        progress("checking", "Checking the Seppia executable")
-        run([self._executable(env_path), "--version"])
-
-    def command(self, launch: Launch) -> Command:
-        return Command(
-            [
-                self._executable(launch.env_path),
-                "serve",
-                launch.model_path,
-                "--model-id",
-                launch.served_name,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                launch.port,
-                "--device",
-                "0",
-                "--ctx",
-                launch.context,
-                "--cors-origin",
-                "off",
-            ],
-            env = {"SEPPIA_API_KEY": launch.key},
-            cwd = str(launch.workdir),
-        )
+        method = quant.get("quant_method") if isinstance(quant, dict) else None
+        if method in self._entry.reject_quantizations:
+            raise ValueError(f"{self.name} does not load {method} checkpoints.")

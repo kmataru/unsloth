@@ -774,6 +774,11 @@ def _current_install(engine: str, info: dict | None) -> bool:
     return bool(info and info.get("profile_digest") == profile_digest(engine) and not stale(info))
 
 
+def can_restore_recipe(engine: str, info: dict) -> bool:
+    server = SERVER_ENGINES.get(engine)
+    return server is None or not server.requires_recipe_match or _current_install(engine, info)
+
+
 # Runs in the engine's interpreter, so it checks both layers as the engine imports them.
 _CHECK = r"""
 import importlib.metadata as metadata, json, re, sys
@@ -896,7 +901,7 @@ def support_reason(
         reason = server.support_reason(gpu)
         if reason:
             return reason
-        if gpu == "cuda":
+        if gpu == "cuda" and server.uses_selected_gpus:
             rows = _driver_rows(gpu_id, wait = wait)
             if rows is _PENDING:
                 return "Checking for a supported NVIDIA GPU."
@@ -1323,6 +1328,7 @@ def status(engine: str) -> dict:
         "current": current,
         "restored": bool(
             info and info.get("restored") and not stale(info) and built_for_this_gpu(engine, info)
+            and can_restore_recipe(engine, info)
         ),
         "shared": bool(info and info.get("shared")),
         "can_rollback": bool(
@@ -1330,6 +1336,7 @@ def status(engine: str) -> dict:
             and isinstance(info.get("previous"), dict)
             and not stale(info["previous"])
             and built_for_this_gpu(engine, info["previous"])
+            and can_restore_recipe(engine, info["previous"])
         ),
         "unsupported_reason": reason,
         "requires_full_install": engine == "strata" and reason == STRATA_FULL_INSTALL_REQUIRED,
@@ -2326,6 +2333,8 @@ def rollback(engine: str) -> dict:
             raise RuntimeError(
                 "The previous engine installation was built for another GPU platform. Update the engine instead."
             )
+        if not can_restore_recipe(engine, previous):
+            raise RuntimeError("The previous installation uses a different engine recipe.")
         _atomic_json(
             root / "active.json",
             {

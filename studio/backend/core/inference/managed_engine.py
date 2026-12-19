@@ -28,6 +28,7 @@ from utils.hardware.hardware import resolve_requested_gpu_ids
 from .engine_install import (
     ENGINE_NAMES,
     built_for_this_gpu,
+    can_restore_recipe,
     driver_library_path,
     engine_lease,
     installed,
@@ -208,12 +209,16 @@ def _card_numbers(name: str, platform: str, gpu_ids: list[int]) -> list[int]:
     return list(gpu_ids)
 
 
-def validate_load(engine: str, request) -> list[int]:
-    """Returns the physical GPU ids to launch on, all inside the GPUs Studio may use."""
-    profile(engine)
+def _validate_load_gpus(engine, request, server) -> tuple[list[int], list[int]]:
     gpu_ids = list(request.gpu_ids or [])
     if len(set(gpu_ids)) != len(gpu_ids) or any(gpu_id < 0 for gpu_id in gpu_ids):
         raise ValueError("Select distinct, non-negative GPU indices.")
+    if server is not None and not server.uses_selected_gpus:
+        if gpu_ids:
+            raise ValueError(f"{server.name} selects its own devices. Use automatic GPU selection.")
+        if reason := support_reason(engine):
+            raise ValueError(reason)
+        return [], []
     if engine == "strata":
         reason = support_reason(engine)
         if reason:
@@ -229,7 +234,6 @@ def validate_load(engine: str, request) -> list[int]:
             gpu_ids = gpu_ids[:1]
     if not gpu_ids:
         raise ValueError("Unsloth has no GPU it can assign to this engine.")
-    server = SERVER_ENGINES.get(engine)
     if server is not None and server.single_gpu and len(gpu_ids) > 1:
         raise ValueError(f"{server.name} runs on one GPU. Select a single GPU.")
     if server is not None and server.sets_device_mask and profile(engine)["platform"] == "rocm":
@@ -268,14 +272,22 @@ def validate_load(engine: str, request) -> list[int]:
                 "Use only HIP_VISIBLE_DEVICES or only ROCR_VISIBLE_DEVICES instead."
             )
     mig_rows = _mig_rows(gpu_ids)
-    for position, gpu_id in enumerate(gpu_ids):
-        checked = int(mig_rows[position]["physical_index"]) if mig_rows else gpu_id
+    physical_gpu_ids = [int(row["physical_index"]) for row in mig_rows] if mig_rows else gpu_ids
+    for gpu_id, checked in zip(gpu_ids, physical_gpu_ids):
         reason = support_reason(engine, checked)
         if reason:
             raise ValueError(f"GPU {gpu_id}: {reason}")
     if server is not None and server.sets_device_mask:
         # Refused here, before the resident model is unloaded.
         _card_numbers(server.name, profile(engine)["platform"], gpu_ids)
+    return gpu_ids, physical_gpu_ids
+
+
+def validate_load(engine: str, request) -> list[int]:
+    """Return GPU IDs inside Studio's selection, or no IDs for a self-configuring engine."""
+    host = profile(engine)
+    server = SERVER_ENGINES.get(engine)
+    gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server)
     info = installed(engine)
     if not info:
         raise ValueError(
@@ -286,12 +298,11 @@ def validate_load(engine: str, request) -> list[int]:
             f"Unsloth's packages changed since {ENGINE_NAMES[engine]} was installed. Repair it in Settings > System > Inference engines."
         )
     if info.get("profile_digest") != profile_digest(engine) and not (
-        info.get("restored") and built_for_this_gpu(engine, info)
+        info.get("restored") and built_for_this_gpu(engine, info) and can_restore_recipe(engine, info)
     ):
         raise ValueError(
             f"Update {ENGINE_NAMES[engine]} in Settings > System > Inference engines first."
         )
-    server = SERVER_ENGINES.get(engine)
     is_gguf = bool(request.gguf_variant or request.model_path.lower().endswith(".gguf"))
     if getattr(request, "is_lora", False) or (
         is_gguf and (server is None or "gguf" not in server.formats)
@@ -304,6 +315,7 @@ def validate_load(engine: str, request) -> list[int]:
     if getattr(request, "chat_template_override", None):
         raise ValueError("Optional engines do not yet support template overrides.")
     if server is not None:
+        server.check_installed(info, host["platform"], physical_gpu_ids)
         if getattr(request, "engine_precision", "auto") != "auto":
             raise ValueError(f"{server.name} loads a model at its stored precision.")
         return gpu_ids
@@ -1078,6 +1090,8 @@ class ManagedEngine:
                 info = installed(self.engine)
                 if info is None:
                     raise RuntimeError("The selected engine is no longer installed.")
+                if not can_restore_recipe(self.engine, info):
+                    raise RuntimeError("The engine recipe changed. Update the engine in Settings.")
                 port = _free_port(_PORT_LIMIT if self.engine == "sglang" else None)
                 self.base_url = f"http://127.0.0.1:{port}"
                 if self.engine == "sglang" and model_path and ":" in model:
@@ -1326,7 +1340,7 @@ class ManagedEngine:
             [info["path"] + "/bin", child_env.get("PATH", os.defpath)]
         )
         own_mask = self.server.sets_device_mask
-        if not own_mask:
+        if self.server.uses_selected_gpus and not own_mask:
             child_env["CUDA_VISIBLE_DEVICES"] = _child_cuda_mask(gpu_ids or [0])
             if info.get("platform") == "rocm":
                 child_env.update(_rocm_visibility(child_env, gpu_ids or [0]))
@@ -1355,7 +1369,7 @@ class ManagedEngine:
         runs.mkdir(mode = 0o700, parents = True, exist_ok = True)
         self._workdir = Path(tempfile.mkdtemp(prefix = "start-", dir = runs))
         # Studio's mask renumbers the selection from zero.
-        picked = list(gpu_ids or [0])
+        picked = list(gpu_ids or [0]) if self.server.uses_selected_gpus else []
         launch_gpus = list(range(len(picked)))
         if own_mask:
             launch_gpus = _card_numbers(self.server.name, info.get("platform"), picked)

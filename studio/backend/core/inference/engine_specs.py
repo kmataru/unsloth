@@ -60,6 +60,8 @@ class ServerEngine:
     sets_device_mask = False
     picks_context = False
     single_gpu = False
+    uses_selected_gpus = True
+    requires_recipe_match = False
 
     def digest(self) -> str:
         return hashlib.sha256(f"{self.id}:{self.version}".encode()).hexdigest()
@@ -83,6 +85,9 @@ class ServerEngine:
         self, env_path: Path, run: Callable[..., str], progress: Callable[..., None]
     ) -> None:
         raise NotImplementedError
+
+    def check_installed(self, info: dict, gpu_platform: str, physical_gpu_ids: list[int]) -> None:
+        """Check the selected installation before replacing the resident model."""
 
     def check_model(self, model_dir: Optional[Path], config: Any) -> None:
         """Raise ValueError for a model this engine cannot load; nothing is unloaded before this."""

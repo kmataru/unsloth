@@ -196,36 +196,50 @@ def test_an_engine_serves_authenticated_chat_and_releases_its_resources(running)
 
 
 def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tmp_path, launch_env):
+    import yaml
+
     from core.inference import engine_registry, managed_engine
 
-    system = engine_install.platform.system()
-    if system not in ("Linux", "Windows") or engine_install.platform.machine() not in ("x86_64", "AMD64"):
-        pytest.skip("This recipe supports Linux and Windows x86-64.")
     registry = tmp_path / "engines.yaml"
+    entry = {
+        "id": "registry-engine",
+        "name": "Registry Engine",
+        "version": "2026-preview",
+        "formats": ["safetensors"],
+        "gpu_selection": "automatic",
+        "readiness": {"path": "/health", "ready_field": ["loaded"]},
+        "launch": {
+            "argv": [
+                "${python}", "${install_dir}/server.py", "--port", "${port}",
+                "--model", "${model_id}", "--requests", "${work_dir}/requests.jsonl",
+            ],
+            "auth_env": "FAKE_ENGINE_KEY",
+        },
+        "variants": [{
+            "id": "native",
+            "install": [{
+                "kind": "command",
+                "argv": [
+                    "${python}", "-c", "import shutil, sys; shutil.copyfile(*sys.argv[1:])",
+                    str(FIXTURE), "${install_dir}/server.py",
+                ],
+            }],
+        }],
+    }
     registry.write_text(
-        'schema_version: 1\nengines:\n'
-        '  - id: registry-engine\n'
-        '    name: Registry Engine\n'
-        '    version: "0.8.0"\n'
-        '    recipe:\n'
-        '      kind: seppia\n'
-        '      compute_capabilities: ["8.6"]\n'
-        '      archives:\n'
-        f'        - system: {system}\n'
-        '          cuda: cu134\n'
-        '          min_driver: 580\n'
-        f'          sha256: {"f" * 64}\n',
+        yaml.safe_dump({"schema_version": 2, "engines": [entry]}),
         encoding = "utf-8",
     )
     engines = engine_registry.load_registry(engine_registry.LocalRegistrySource(registry), set())
     registered = engines["registry-engine"]
     monkeypatch.setitem(engine_specs.SERVER_ENGINES, registered.id, registered)
     monkeypatch.setitem(engine_install.ENGINE_NAMES, registered.id, registered.name)
-    # Keep the real registry entry and readiness check while substituting the server executable.
-    monkeypatch.setattr(registered, "install", fake.install)
-    monkeypatch.setattr(registered, "command", fake.command)
-    monkeypatch.setattr(managed_engine, "resolve_requested_gpu_ids", lambda ids: ids or [0])
-    monkeypatch.setattr(managed_engine, "_child_cuda_mask", lambda ids: "0")
+    def unexpected_gpu(*args, **kwargs):
+        pytest.fail("The engine's recipe does not require Studio GPU selection.")
+
+    monkeypatch.setattr(engine_install, "_driver_rows", unexpected_gpu)
+    monkeypatch.setattr(managed_engine, "resolve_requested_gpu_ids", unexpected_gpu)
+    monkeypatch.setattr(managed_engine, "_child_cuda_mask", unexpected_gpu)
 
     assert registered.id in engine_specs.managed_engine_ids()
     assert engine_install.status(registered.id)["name"] == "Registry Engine"
@@ -233,9 +247,11 @@ def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tm
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text("{}", encoding = "utf-8")
+    request = SimpleNamespace(gpu_ids = [], gguf_variant = None, model_path = str(model))
+    assert managed_engine.validate_load(registered.id, request) == []
     engine = managed_engine.ManagedEngine(registered.id)
     try:
-        engine.start("org/model", 4096, [0], launch_env, model_path = str(model))
+        engine.start("org/model", 4096, [], launch_env, model_path = str(model))
         process, workdir = engine.process, engine._workdir
         chunks = engine.generate(messages = [{"role": "user", "content": "hi"}])
         assert "".join(chunks) == "Hello from the fake engine."

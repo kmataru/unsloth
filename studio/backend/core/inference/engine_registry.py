@@ -9,10 +9,12 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from string import Template
 from typing import Annotated, Literal, Protocol
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from .engine_specs import SERVER_ENGINES, STACK_ENGINES, ServerEngine
 
@@ -54,42 +56,163 @@ class _Schema(BaseModel):
     model_config = ConfigDict(extra = "forbid", strict = True, frozen = True)
 
 
-class FreeTokenRecipe(_Schema):
-    kind: Literal["freetoken"]
-    min_driver: Annotated[int, Field(gt = 0)]
+_Slug = Annotated[str, StringConstraints(pattern = r"^[a-z][a-z0-9-]{0,62}$")]
+_Text = Annotated[str, StringConstraints(min_length = 1, pattern = r"^[^\x00]+$")]
+_EnvValue = Annotated[str, StringConstraints(pattern = r"^[^\x00]*$")]
+_EnvName = Annotated[str, StringConstraints(pattern = r"^[A-Za-z_][A-Za-z0-9_]*$")]
+_JsonPath = list[str | Annotated[int, Field(ge = 0)]]
+_COMMON_VARS = ("install_dir", "python", "version", "exe_suffix")
+_INSTALL_VARS = (*_COMMON_VARS, "uv", "link_mode")
+_LAUNCH_VARS = (
+    *_COMMON_VARS,
+    "work_dir",
+    "host",
+    "port",
+    "model_path",
+    "model_id",
+    "context",
+    "gpu_ids",
+    "gpu_id",
+)
 
 
-class SeppiaArchive(_Schema):
-    system: Literal["Linux", "Windows"]
-    cuda: Annotated[str, StringConstraints(pattern = r"^cu[0-9]{3}$")]
-    min_driver: Annotated[int, Field(gt = 0)]
+class RecipeCommand(_Schema):
+    argv: Annotated[list[_EnvValue], Field(min_length = 1)]
+    env: dict[_EnvName, _EnvValue] = Field(default_factory = dict)
+
+    @model_validator(mode = "after")
+    def check_executable(self):
+        if not self.argv[0].strip():
+            raise ValueError("A recipe command must name an executable.")
+        return self
+
+    def variables(self, allowed: tuple[str, ...]) -> set[str]:
+        bindings = dict.fromkeys(allowed, "")
+        variables = set()
+        for value in (*self.argv, *self.env.values()):
+            template = Template(value)
+            try:
+                template.substitute(bindings)
+            except KeyError as exc:
+                raise ValueError(f"Unknown recipe variable ${{{exc.args[0]}}}.") from exc
+            variables.update(template.get_identifiers())
+        return variables
+
+
+class CommandStep(RecipeCommand):
+    kind: Literal["command"]
+
+    @model_validator(mode = "after")
+    def check_variables(self):
+        self.variables(_INSTALL_VARS)
+        return self
+
+
+class LaunchCommand(RecipeCommand):
+    auth_env: _EnvName | None = None
+
+    @model_validator(mode = "after")
+    def check_variables(self):
+        if "port" not in self.variables(_LAUNCH_VARS):
+            raise ValueError("The launch command or environment must use the ${port} variable.")
+        if self.auth_env and any(k.upper() == self.auth_env.upper() for k in self.env):
+            raise ValueError("The authentication variable is set by Studio.")
+        return self
+
+
+class ArchiveStep(_Schema):
+    kind: Literal["archive"]
+    url: _Text
+    format: Literal["zip", "tar.gz", "tar.xz", "tar.bz2", "tar"]
     sha256: Annotated[str, StringConstraints(pattern = r"^[0-9a-f]{64}$")]
 
+    @model_validator(mode = "after")
+    def check_url(self):
+        url = urlsplit(self.url)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
+            raise ValueError("An archive requires an HTTPS URL without embedded credentials.")
+        return self
 
-class SeppiaRecipe(_Schema):
-    kind: Literal["seppia"]
-    compute_capabilities: Annotated[
-        list[Annotated[str, StringConstraints(pattern = r"^[0-9]+\.[0-9]+$")]], Field(min_length = 1)
-    ]
-    archives: Annotated[list[SeppiaArchive], Field(min_length = 1)]
+
+class VariantMatch(_Schema):
+    system: _Text | None = None
+    architecture: Annotated[str, StringConstraints(pattern = r"^[a-z0-9_]+$")] | None = None
+    gpu_platform: Literal["cuda", "rocm"] | None = None
+    min_nvidia_driver: Annotated[int, Field(gt = 0)] | None = None
+    nvidia_compute_capabilities: list[
+        Annotated[str, StringConstraints(pattern = r"^[0-9]+\.[0-9]+$")]
+    ] = Field(default_factory = list)
+
+    @property
+    def requires_nvidia(self) -> bool:
+        return self.min_nvidia_driver is not None or bool(self.nvidia_compute_capabilities)
+
+
+class RecipeVariant(_Schema):
+    id: _Slug
+    match: VariantMatch = Field(default_factory = VariantMatch)
+    install: list[Annotated[CommandStep | ArchiveStep, Field(discriminator = "kind")]] = Field(
+        default_factory = list
+    )
+    launch: LaunchCommand | None = None
+
+
+class Readiness(_Schema):
+    path: Annotated[str, StringConstraints(pattern = r"^/[A-Za-z0-9._/-]*$")] = "/v1/models"
+    ready_field: _JsonPath = Field(default_factory = lambda: ["data", 0, "id"])
+    equals: str | int | bool | None = None
+    context_field: _JsonPath = Field(default_factory = list)
+
+    @model_validator(mode = "after")
+    def check_condition(self):
+        if self.equals is not None and not self.ready_field:
+            raise ValueError("A readiness comparison needs a ready_field.")
+        return self
 
 
 class EngineEntry(_Schema):
-    id: Annotated[str, StringConstraints(pattern = r"^[a-z][a-z0-9-]{0,62}$")]
+    id: _Slug
     name: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
-    version: Annotated[str, StringConstraints(pattern = r"^[0-9]+\.[0-9]+\.[0-9]+$")]
-    recipe: Annotated[FreeTokenRecipe | SeppiaRecipe, Field(discriminator = "kind")]
+    version: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
+    formats: Annotated[list[_Slug], Field(min_length = 1)]
+    reject_quantizations: list[_Slug] = Field(default_factory = list)
+    gpu_selection: Literal["studio", "physical", "automatic"] = "studio"
+    single_gpu: bool = False
+    readiness: Readiness = Field(default_factory = Readiness)
+    launch: LaunchCommand | None = None
+    variants: Annotated[list[RecipeVariant], Field(min_length = 1)]
+
+    @model_validator(mode = "after")
+    def check_variants(self):
+        if len({variant.id for variant in self.variants}) != len(self.variants):
+            raise ValueError("Recipe variant IDs must be unique.")
+        for variant in self.variants:
+            launch = variant.launch or self.launch
+            if launch is None:
+                raise ValueError(f"Recipe variant {variant.id} needs a launch command.")
+            if variant.match.requires_nvidia and variant.match.gpu_platform != "cuda":
+                raise ValueError("NVIDIA requirements require gpu_platform: cuda.")
+            if self.gpu_selection == "automatic" and variant.match.gpu_platform:
+                raise ValueError("Automatic GPU selection does not use Studio GPU requirements.")
+            if self.gpu_selection == "automatic" and (
+                {"gpu_id", "gpu_ids"} & launch.variables(_LAUNCH_VARS)
+            ):
+                raise ValueError("Automatic GPU selection does not provide GPU IDs.")
+        return self
 
 
 class _Registry(_Schema):
-    schema_version: Annotated[int, Field(ge = 1, le = 1)]
+    schema_version: Annotated[int, Field(ge = 2, le = 2)]
     engines: list[EngineEntry]
 
 
 def load_registry(source: RegistrySource, reserved_ids: set[str]) -> dict[str, ServerEngine]:
-    from .engine_registry_recipes import FreeToken, Seppia
+    from .engine_registry_recipes import RecipeEngine
 
-    registry = _Registry.model_validate(yaml.load(source.read(), Loader = _RegistryLoader))
+    data = yaml.load(source.read(), Loader = _RegistryLoader)
+    if isinstance(data, dict) and data.get("schema_version") == 1:
+        raise ValueError("Registry schema 1 is obsolete. Use the schema 2 registry file.")
+    registry = _Registry.model_validate(data)
     engines: dict[str, ServerEngine] = {}
     for entry in registry.engines:
         if entry.id in reserved_ids or entry.id in engines:
@@ -98,10 +221,7 @@ def load_registry(source: RegistrySource, reserved_ids: set[str]) -> dict[str, S
             len(entry.id) == 4 and entry.id[:3] in {"com", "lpt"} and entry.id[-1].isdigit()
         ):
             raise ValueError(f"Inference engine ID cannot be used as a directory: {entry.id}.")
-        if isinstance(entry.recipe, FreeTokenRecipe):
-            engines[entry.id] = FreeToken(entry, entry.recipe)
-        else:
-            engines[entry.id] = Seppia(entry, entry.recipe)
+        engines[entry.id] = RecipeEngine(entry)
     return engines
 
 

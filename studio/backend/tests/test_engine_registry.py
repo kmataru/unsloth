@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from core.inference.engine_specs import Launch
 
 @pytest.fixture
 def registry_file(tmp_path):
-    def write(*entries, schema_version = 1):
+    def write(*entries, schema_version = 2):
         path = tmp_path / "engine registry.yaml"
         path.write_text(
             yaml.safe_dump({"schema_version": schema_version, "engines": list(entries)}),
@@ -36,36 +37,35 @@ def registry_file(tmp_path):
 
 
 @pytest.fixture
-def free_token():
+def entry():
     return {
-        "id": "test-freetoken",
-        "name": "My FreeToken",
-        "version": "0.2.5",
-        "recipe": {"kind": "freetoken", "min_driver": 580},
-    }
-
-
-@pytest.fixture
-def seppia():
-    return {
-        "id": "test-seppia",
-        "name": "My Seppia",
-        "version": "0.8.0",
-        "recipe": {
-            "kind": "seppia",
-            "compute_capabilities": ["8.6", "8.9", "12.0"],
-            "archives": [
-                {"system": "Windows", "cuda": "cu128", "min_driver": 570, "sha256": "a" * 64},
-                {"system": "Windows", "cuda": "cu134", "min_driver": 580, "sha256": "b" * 64},
-                {"system": "Linux", "cuda": "cu134", "min_driver": 580, "sha256": "c" * 64},
+        "id": "test-inference-server",
+        "name": "Custom Inference Server",
+        "version": "2026-preview",
+        "formats": ["safetensors", "gguf"],
+        "gpu_selection": "physical",
+        "single_gpu": True,
+        "reject_quantizations": ["unsupported-format"],
+        "launch": {
+            "argv": [
+                "${install_dir}/custom-launcher",
+                "start",
+                "--listen=${host}:${port}",
+                "--checkpoint",
+                "${model_path}",
+                "--devices",
+                "${gpu_ids}",
             ],
+            "env": {"MODEL_ALIAS": "${model_id}"},
+            "auth_env": "CUSTOM_SERVER_KEY",
         },
+        "variants": [{"id": "portable"}],
     }
 
 
 @pytest.mark.parametrize("configured", [False, True])
-def test_studio_registers_local_entries_before_listing_engines(configured, registry_file, free_token):
-    path = registry_file(free_token)
+def test_studio_registers_an_unknown_engine_before_listing(configured, registry_file, entry):
+    path = registry_file(entry)
     backend = str(Path(__file__).resolve().parents[1])
     env = {**os.environ, "PYTHONPATH": backend}
     env.pop(engine_registry.REGISTRY_ENV, None)
@@ -88,19 +88,24 @@ def test_studio_registers_local_entries_before_listing_engines(configured, regis
     )
     engines = json.loads(result.stdout.splitlines()[-1])
     assert {"vllm", "sglang", "strata", "tabbyapi"} <= engines.keys()
-    assert engines.get(free_token["id"]) == (free_token["name"] if configured else None)
+    assert engines.get(entry["id"]) == (entry["name"] if configured else None)
 
 
-@pytest.mark.parametrize("failure", ["missing", "malformed", "version", "duplicate-id", "reserved-id"])
-def test_bad_registry_keeps_built_in_engines(failure, registry_file, free_token, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "failure", ["missing", "malformed", "version", "duplicate-id", "reserved-id", "unknown-variable"]
+)
+def test_bad_registry_keeps_built_in_engines(failure, registry_file, entry, monkeypatch, caplog):
     if failure == "version":
-        path = registry_file(free_token, schema_version = 2)
+        path = registry_file(entry, schema_version = 1)
     elif failure == "duplicate-id":
-        path = registry_file(free_token, free_token)
+        path = registry_file(entry, entry)
     elif failure == "reserved-id":
-        path = registry_file({**free_token, "id": "vllm"})
+        path = registry_file({**entry, "id": "vllm"})
+    elif failure == "unknown-variable":
+        entry["launch"]["argv"].append("${argv_secret}")
+        path = registry_file({**entry, "id": "other-id"}, entry)
     else:
-        path = registry_file(free_token)
+        path = registry_file(entry)
         if failure == "missing":
             path = path.with_name("missing.yaml")
         else:
@@ -112,88 +117,139 @@ def test_bad_registry_keeps_built_in_engines(failure, registry_file, free_token,
     assert "Could not load UNSLOTH_ENGINE_REGISTRY" in caplog.text
 
 
-def test_duplicate_registry_fields_fail(registry_file, free_token):
-    path = registry_file(free_token)
+def test_duplicate_registry_fields_fail(registry_file, entry):
+    path = registry_file(entry)
     with path.open("a", encoding = "utf-8") as file:
-        file.write("schema_version: 1\n")
+        file.write("schema_version: 2\n")
     with pytest.raises(ValueError, match = "Duplicate registry field"):
         engine_registry.load_registry(engine_registry.LocalRegistrySource(path), set())
 
 
-def test_recipe_changes_affect_the_installed_profile_digest(registry_file, free_token):
-    path = registry_file(free_token)
+def test_recipe_changes_require_installing_the_new_recipe(registry_file, entry, monkeypatch):
+    path = registry_file(entry)
     source = engine_registry.LocalRegistrySource(path)
-    first = engine_registry.load_registry(source, set())[free_token["id"]]
-    registry_file({**free_token, "recipe": {"kind": "freetoken", "min_driver": 590}})
-    updated = engine_registry.load_registry(source, set())[free_token["id"]]
+    first = engine_registry.load_registry(source, set())[entry["id"]]
+    entry["launch"]["argv"].append("--new-option")
+    registry_file(entry)
+    updated = engine_registry.load_registry(source, set())[entry["id"]]
     assert first.version == updated.version
     assert first.digest() != updated.digest()
+    monkeypatch.setitem(engine_registry.SERVER_ENGINES, updated.id, updated)
+    assert engine_install.can_restore_recipe(updated.id, {"profile_digest": updated.digest()})
+    assert not engine_install.can_restore_recipe(updated.id, {"profile_digest": first.digest()})
 
 
-def test_freetoken_installs_a_pinned_package_and_launches_on_the_selected_gpu(
-    registry_file, free_token, monkeypatch, tmp_path
-):
-    source = engine_registry.LocalRegistrySource(registry_file(free_token))
-    engine = engine_registry.load_registry(source, set())[free_token["id"]]
+def test_recipe_defines_readiness_and_context_fields(registry_file, entry):
+    entry["readiness"] = {
+        "path": "/status",
+        "ready_field": ["runtime", "state"],
+        "equals": "ready",
+        "context_field": ["runtime", "context_length"],
+    }
+    source = engine_registry.LocalRegistrySource(registry_file(entry))
+    engine = engine_registry.load_registry(source, set())[entry["id"]]
+    ready = {"runtime": {"state": "ready", "context_length": 8192}}
+    assert engine.health_path == "/status"
+    assert not engine.ready({"runtime": {"state": "loading"}}, None)
+    assert engine.ready(ready, None)
+    assert engine.picks_context and engine.served_context(ready, None) == 8192
+
+
+def test_manifest_can_supply_its_own_commands_and_flags(registry_file, entry, monkeypatch, tmp_path):
+    entry["variants"][0]["install"] = [
+        {
+            "kind": "command",
+            "argv": ["${uv}", "example-installer", "--into", "${install_dir}", "${version}"],
+            "env": {"COPY_MODE": "${link_mode}"},
+        },
+        {"kind": "command", "argv": ["${install_dir}/custom-launcher", "check"]},
+    ]
+    source = engine_registry.LocalRegistrySource(registry_file(entry))
+    engine = engine_registry.load_registry(source, set())[entry["id"]]
     monkeypatch.setattr(engine_install, "_uv_executable", lambda: "uv")
     monkeypatch.setattr(engine_install, "package_link_mode", lambda _: "copy")
+    monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [("580.1", "8.6")])
     commands = []
-    engine.install(tmp_path, commands.append, lambda *_: None)
-    assert commands[0] == ["uv", "venv", "--python", "3.12", tmp_path / "venv"]
-    assert commands[1][-1] == "freetoken[accel]==0.2.5"
-    assert commands[-1] == [tmp_path / "venv" / "bin" / "ft", "--version"]
-    assert engine.nvidia_support_reason([["579.1", "8.6"]])
-    assert engine.nvidia_support_reason([["580.1", "8.6"]]) is None
-
-    launch = Launch(tmp_path, "/a model", "model", 1234, "test-secret", 4096, [2], tmp_path)
-    command = engine.command(launch)
-    assert command.argv[command.argv.index("--gpu") + 1] == 2
-    assert command.argv[command.argv.index("--model") + 1] == "/a model"
-    assert "test-secret" not in command.argv
-    assert command.env["FREETOKEN_API_KEY"] == "test-secret"
-
-
-@pytest.mark.parametrize(("driver", "variant"), [("617.42", "cu134"), ("572.10", "cu128")])
-def test_seppia_selects_and_verifies_a_pinned_archive(
-    registry_file, seppia, monkeypatch, tmp_path, driver, variant
-):
-    source = engine_registry.LocalRegistrySource(registry_file(seppia))
-    engine = engine_registry.load_registry(source, set())[seppia["id"]]
-    monkeypatch.setattr(engine_registry_recipes.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [[driver, "8.6"]])
-    commands = []
-    engine.install(tmp_path, commands.append, lambda *_: None)
-    assert commands[0][-3:] == [
-        f"https://github.com/sfumato-ai/seppia/releases/download/v0.8.0/seppia-windows-x86_64-{variant}.zip",
-        next(
-            asset["sha256"]
-            for asset in seppia["recipe"]["archives"]
-            if asset["system"] == "Windows" and asset["cuda"] == variant
+    engine.install(tmp_path, lambda argv, **kw: commands.append((argv, kw)), lambda *_: None)
+    assert commands == [
+        (
+            ["uv", "example-installer", "--into", str(tmp_path), "2026-preview"],
+            {"cwd": str(tmp_path), "env": {"COPY_MODE": "copy"}},
         ),
-        tmp_path,
+        (
+            [f"{tmp_path}/custom-launcher", "check"],
+            {"cwd": str(tmp_path), "env": {}},
+        ),
     ]
-    assert commands[1] == [tmp_path / "bin" / "seppia.exe", "--version"]
+    launch = Launch(tmp_path, "/a model", "model", 1234, "test-secret", 4096, [2, 4], tmp_path)
+    command = engine.command(launch)
+    assert command.argv[-5:] == ["--listen=127.0.0.1:1234", "--checkpoint", "/a model", "--devices", "2,4"]
+    assert command.env == {"MODEL_ALIAS": "model", "CUSTOM_SERVER_KEY": "test-secret"}
+    assert "test-secret" not in command.argv
+    with pytest.raises(ValueError, match = "unsupported-format"):
+        engine.check_config({"text_config": {"quantization_config": {"quant_method": "unsupported-format"}}})
+
+
+@pytest.mark.parametrize(("driver", "variant"), [("617.42", "fast"), ("572.10", "fallback")])
+def test_selects_supported_variant_and_keeps_its_launch_after_restart(
+    registry_file, entry, monkeypatch, tmp_path, driver, variant
+):
+    entry["variants"] = [
+        {
+            "id": name,
+            "match": {
+                "system": "Windows",
+                "architecture": "x86_64",
+                "gpu_platform": "cuda",
+                "min_nvidia_driver": floor,
+                "nvidia_compute_capabilities": ["8.6"],
+            },
+            "install": [
+                {"kind": "archive", "url": f"https://example.test/{name}", "format": "zip", "sha256": "a" * 64}
+            ],
+            "launch": {"argv": [f"{name}-launcher", "${port}"]},
+        }
+        for name, floor in [("fast", 580), ("fallback", 570)]
+    ]
+    source = engine_registry.LocalRegistrySource(registry_file(entry))
+    monkeypatch.setattr(engine_registry_recipes.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(engine_registry_recipes.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(engine_install, "gpu_platform", lambda: "cuda")
+    monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [[driver, "8.6"]])
+    engine = engine_registry.load_registry(source, set())[entry["id"]]
+    commands = []
+    engine.install(tmp_path, lambda argv, **_: commands.append(argv), lambda *_: None)
+    assert commands[0][-4:] == [f"https://example.test/{variant}", "a" * 64, "zip", tmp_path]
     assert engine.nvidia_support_reason([["617.42", "7.5"]])
 
+    reloaded = engine_registry.load_registry(source, set())[entry["id"]]
     launch = Launch(tmp_path, "/a model", "model", 1234, "test-secret", 4096, [0], tmp_path)
-    command = engine.command(launch)
-    assert command.argv[:3] == [tmp_path / "bin" / "seppia.exe", "serve", "/a model"]
-    assert command.argv[command.argv.index("--device") + 1] == "0"
-    assert "test-secret" not in command.argv
-    assert command.env["SEPPIA_API_KEY"] == "test-secret"
+    assert reloaded.command(launch).argv == [f"{variant}-launcher", "1234"]
+    reloaded.check_installed({"path": tmp_path}, "cuda", [0])
+    monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [["617.42", "7.5"]])
+    with pytest.raises(ValueError, match = "GPU selection"):
+        reloaded.check_installed({"path": tmp_path}, "cuda", [0])
 
 
-def test_release_hash_is_verified_before_extraction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("archive_format", ["zip", "tar.xz"])
+def test_release_hash_is_verified_before_extraction(tmp_path, monkeypatch, archive_format):
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("bin/seppia.exe", b"fixture")
+    if archive_format == "zip":
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("bin/custom-launcher", b"fixture")
+    else:
+        with tarfile.open(fileobj = buffer, mode = "w:xz") as archive:
+            member = tarfile.TarInfo("bin/custom-launcher")
+            member.size = len(b"fixture")
+            archive.addfile(member, io.BytesIO(b"fixture"))
     content = buffer.getvalue()
     monkeypatch.setattr(
         engine_release_archive.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(content)
     )
-    url = "https://example.test/fixture.zip"
+    url = "https://example.test/independent-of-file-extension"
     with pytest.raises(ValueError, match = "Checksum mismatch"):
-        engine_release_archive.install_release(url, "0" * 64, tmp_path)
+        engine_release_archive.install_release(url, "0" * 64, archive_format, tmp_path)
     assert list(tmp_path.iterdir()) == []
-    engine_release_archive.install_release(url, hashlib.sha256(content).hexdigest(), tmp_path)
-    assert (tmp_path / "bin" / "seppia.exe").read_bytes() == b"fixture"
+    digest = hashlib.sha256(content).hexdigest()
+    engine_release_archive.install_release(url, digest, archive_format, tmp_path)
+    assert (tmp_path / "bin" / "custom-launcher").read_bytes() == b"fixture"
