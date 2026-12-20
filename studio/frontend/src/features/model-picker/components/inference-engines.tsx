@@ -367,20 +367,25 @@ function StrataFullInstallNotice({
 
 function EngineStageBadge({
   engine,
+  label,
   className,
 }: {
   engine: string;
+  label?: string | null;
   className?: string;
 }) {
   const t = useT();
-  const stage = engineStage(engine);
+  const stage = label ?? engineStage(engine);
   if (!stage) return null;
+  const normalized = stage.toLowerCase();
   return (
     <Badge
       variant="secondary"
       className={cn("h-4 px-1.5 text-ui-10 text-muted-foreground", className)}
     >
-      {t(stage === "alpha" ? "shell.alpha" : "shell.beta")}
+      {normalized === "alpha" || normalized === "beta"
+        ? t(normalized === "alpha" ? "shell.alpha" : "shell.beta")
+        : stage}
     </Badge>
   );
 }
@@ -392,7 +397,7 @@ export function InferenceEnginesSection({
   const t = useT();
   const isOwner = useIsAccountOwner();
   const { engines, error, registries } = useEngines(true, false, true);
-  const { builtIn, registries: groups } = groupEnginesByRegistry(engines);
+  const { builtIn, registries: groups } = groupEnginesByRegistry(engines, registries);
   const enginesIn = (id: string) => groups.find(({ source }) => source.id === id)?.engines ?? [];
   const engineNote = (engine: EngineStatus) => {
     const installed = engine.installed
@@ -419,7 +424,7 @@ export function InferenceEnginesSection({
     <SettingsRow
       key={engine.engine}
       label={nameOf(engine)}
-      badge={<EngineStageBadge engine={engine.engine} />}
+      badge={<EngineStageBadge engine={engine.engine} label={engine.badge} />}
       description={engineNote(engine)}
     >
       <EngineInstall engine={engine} management={true} />
@@ -635,6 +640,7 @@ export function InferenceEnginePicker({
                   {nameOf(engine)}
                   <EngineStageBadge
                     engine={engine.engine}
+                    label={engine.badge}
                     className="in-data-[slot=select-trigger]:hidden"
                   />
                   {engine.installed

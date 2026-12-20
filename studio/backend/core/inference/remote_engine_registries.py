@@ -5,7 +5,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import logging
 import re
@@ -18,6 +18,7 @@ from storage.studio_db import get_app_setting, upsert_app_settings
 from utils.account_context import OWNER, run_as
 
 from . import engine_install, engine_registry
+from .engine_registry import RegistryContents
 from .engine_specs import SERVER_ENGINES, STACK_ENGINES, EngineRegistrySource, ServerEngine
 
 OFFICIAL_REPOSITORY = "kmataru/unsloth-registry"
@@ -45,6 +46,7 @@ class GithubRegistry:
     repository: str
     status: str = "loading"
     text: str | None = None
+    builtins: dict[str, str | None] = field(default_factory = dict)
 
     @property
     def official(self) -> bool:
@@ -59,7 +61,10 @@ class GithubRegistry:
         return f"https://github.com/{self.repository}"
 
     def describe(self) -> dict:
-        return {"id": self.id, "name": self.repository, "url": self.url, "status": self.status}
+        return {
+            "id": self.id, "name": self.repository, "url": self.url, "status": self.status,
+            "builtins": self.builtins,
+        }
 
 
 def _repository(url: str) -> str:
@@ -100,9 +105,9 @@ def _download(repository: str) -> str:
         raise RegistryUnavailable("The repository's engines.yaml must use UTF-8.") from exc
 
 
-def _parse(source: GithubRegistry, text: str) -> dict[str, ServerEngine]:
+def _parse(source: GithubRegistry, text: str) -> RegistryContents:
     try:
-        entries = engine_registry.parse_registry(
+        contents = engine_registry.parse_registry(
             text,
             EngineRegistrySource(source.id, source.repository),
             set(STACK_ENGINES) | {"auto", "default"},
@@ -110,12 +115,12 @@ def _parse(source: GithubRegistry, text: str) -> dict[str, ServerEngine]:
     except (ValueError, yaml.YAMLError, RecursionError) as exc:
         raise RegistryUnavailable("The repository's engines.yaml does not match Studio's registry schema.") from exc
     engines = {}
-    for recipe, engine in entries.items():
+    for recipe, engine in contents.engines.items():
         # A GitHub recipe can never take over an install from another repository or the local registry.
         key = hashlib.sha256(f"{source.repository}/{recipe}".encode()).hexdigest()[:32]
         engine.id = f"github-{key}-{recipe[:20]}"
         engines[engine.id] = engine
-    return engines
+    return RegistryContents(engines, contents.builtins)
 
 
 def _publish(engines: dict[str, ServerEngine]) -> None:
@@ -136,25 +141,25 @@ def _load(source: GithubRegistry) -> None:
     status = "ready"
     try:
         text = _download(source.repository)
-        engines = _parse(source, text)
+        contents = _parse(source, text)
     except RegistryUnavailable as exc:
         _LOG.info("Could not load registry %s: %s", source.repository, exc)
-        status, text, engines = "error", source.text, {}
+        status, text, contents = "error", source.text, RegistryContents()
         if text is not None:
             try:
-                engines = _parse(source, text)
+                contents = _parse(source, text)
                 status = "cached"
             except RegistryUnavailable:
                 pass
     with registry_lock:
         if _sources.get(source.id) is not source:
             return
-        if SERVER_ENGINES.keys() & engines.keys():
+        if SERVER_ENGINES.keys() & contents.engines.keys():
             _LOG.warning("Registry %s has a conflicting managed engine ID", source.repository)
-            status, text, engines = "error", source.text, {}
-        result = GithubRegistry(source.repository, status, text)
+            status, text, contents = "error", source.text, RegistryContents()
+        result = GithubRegistry(source.repository, status, text, contents.builtins)
         _sources[source.id] = result
-        _publish(engines)
+        _publish(contents.engines)
         if status == "ready" and text != source.text:
             try:
                 _persist(_sources)
@@ -196,6 +201,7 @@ def catalog() -> dict:
     with registry_lock:
         return {
             "local_status": engine_registry.local_registry_status,
+            "local_builtins": engine_registry.local_registry_builtins,
             "official": _sources["official"].describe(),
             "community": [source.describe() for source in _sources.values() if not source.official],
         }
@@ -218,13 +224,13 @@ def change_community(*, source_id: str | None = None, url: str | None = None) ->
             if source_id is None and len(_sources) > _MAX_COMMUNITY_REGISTRIES:
                 raise RegistryConflict("The community registry list is full.")
     text = _download(source.repository) if source is not None else None
-    engines = _parse(source, text) if source is not None else {}
+    contents = _parse(source, text) if source is not None else RegistryContents()
     with registry_lock, ExitStack() as leases:
         current = _sources.get(source_id)
         if before is not None and (current is None or current.repository != before.repository):
             raise RegistryConflict("This registry changed while you were editing it. Try again.")
         if source is not None:
-            if source.id in _sources or SERVER_ENGINES.keys() & engines.keys():
+            if source.id in _sources or SERVER_ENGINES.keys() & contents.engines.keys():
                 raise RegistryConflict("This community registry or its engine IDs are already configured.")
             if source_id is None and len(_sources) > _MAX_COMMUNITY_REGISTRIES:
                 raise RegistryConflict("The community registry list is full.")
@@ -243,11 +249,11 @@ def change_community(*, source_id: str | None = None, url: str | None = None) ->
         if source_id is not None:
             del proposed[source_id]
         if source is not None:
-            proposed[source.id] = GithubRegistry(source.repository, "ready", text)
+            proposed[source.id] = GithubRegistry(source.repository, "ready", text, contents.builtins)
         _persist(proposed)
         for engine_id in old_ids:
             del SERVER_ENGINES[engine_id]
             engine_install.ENGINE_NAMES.pop(engine_id, None)
         _sources.clear()
         _sources.update(proposed)
-        _publish(engines)
+        _publish(contents.engines)

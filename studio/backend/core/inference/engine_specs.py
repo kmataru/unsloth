@@ -52,6 +52,7 @@ class ServerEngine:
     # False: the user runs this engine; Studio never installs or loads it.
     managed = True
     version = ""
+    badge: str | None = None
     registry_source: EngineRegistrySource | None = None
     formats: tuple = ()
     systems: tuple = ("Linux",)

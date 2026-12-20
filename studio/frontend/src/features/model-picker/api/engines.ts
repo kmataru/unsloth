@@ -12,15 +12,19 @@ import {
 } from "../../../lib/managed-engine.ts";
 
 export type InferenceEngine = InferenceEngineId;
+type BuiltinEngineReferences = Record<string, string | null>;
+
 export interface GitHubEngineRegistry {
   id: string;
   name: string;
   url: string;
   status: "loading" | "ready" | "cached" | "error";
+  builtins?: BuiltinEngineReferences;
 }
 
 export interface EngineRegistries {
   local_status: "unconfigured" | "ready" | "error";
+  local_builtins?: BuiltinEngineReferences;
   official: GitHubEngineRegistry;
   community: GitHubEngineRegistry[];
 }
@@ -28,6 +32,7 @@ export interface EngineRegistries {
 export interface EngineStatus {
   engine: ManagedEngineId;
   name?: string;
+  badge?: string | null;
   registry_source?: { id: string; name: string } | null;
   formats?: string[];
   version: string;
@@ -58,7 +63,10 @@ export interface EngineStatus {
   };
 }
 
-export function groupEnginesByRegistry(engines: readonly EngineStatus[]) {
+export function groupEnginesByRegistry(
+  engines: readonly EngineStatus[],
+  catalog?: EngineRegistries | null,
+) {
   const builtIn: EngineStatus[] = [];
   const registries = new Map<
     string,
@@ -78,6 +86,27 @@ export function groupEnginesByRegistry(engines: readonly EngineStatus[]) {
       group.engines.push(engine);
     } else {
       registries.set(source.id, { source, engines: [engine] });
+    }
+  }
+  if (catalog) {
+    const builtInById = new Map(builtIn.map((engine) => [engine.engine, engine]));
+    const sources = [
+      { id: "local", name: "Local registry", builtins: catalog.local_builtins },
+      catalog.official,
+      ...catalog.community,
+    ];
+    for (const { id, name, builtins } of sources) {
+      if (!builtins) continue;
+      const source = { id, name };
+      const references = [];
+      for (const [engineId, badge] of Object.entries(builtins)) {
+        const row = builtInById.get(engineId);
+        if (row) references.push({ ...row, badge: badge ?? row.badge, registry_source: source });
+      }
+      if (references.length) {
+        const recipeRows = registries.get(id)?.engines ?? [];
+        registries.set(id, { source, engines: [...references, ...recipeRows] });
+      }
     }
   }
   return { builtIn, registries: [...registries.values()] };

@@ -27,10 +27,13 @@ from core.inference.engine_specs import Launch
 
 @pytest.fixture
 def registry_file(tmp_path):
-    def write(*entries, schema_version = 2):
+    def write(*entries, schema_version = 2, builtins = None):
         path = tmp_path / "engine registry.yaml"
+        data = {"schema_version": schema_version, "engines": list(entries)}
+        if builtins is not None:
+            data["builtins"] = builtins
         path.write_text(
-            yaml.safe_dump({"schema_version": schema_version, "engines": list(entries)}),
+            yaml.safe_dump(data),
             encoding = "utf-8",
         )
         return path
@@ -67,7 +70,8 @@ def entry():
 
 @pytest.mark.parametrize("configured", [False, True])
 def test_studio_registers_an_unknown_engine_before_listing(configured, registry_file, entry):
-    path = registry_file(entry)
+    builtin_refs = [{"id": "vllm", "badge": " BETA "}, {"id": "next-engine", "badge": "Preview"}]
+    path = registry_file(entry, builtins = builtin_refs)
     backend = str(Path(__file__).resolve().parents[1])
     env = {**os.environ, "PYTHONPATH": backend}
     env.pop(engine_registry.REGISTRY_ENV, None)
@@ -80,7 +84,9 @@ def test_studio_registers_an_unknown_engine_before_listing(configured, registry_
             "-c",
             "import json; from core.inference import engine_install as install; "
             "from core.inference.engine_specs import managed_engine_ids; "
-            "print(json.dumps({entry: install.ENGINE_NAMES[entry] for entry in managed_engine_ids()}))",
+            "from core.inference.engine_registry import local_registry_builtins; "
+            "print(json.dumps(({entry: install.ENGINE_NAMES[entry] for entry in managed_engine_ids()}, "
+            "local_registry_builtins)))",
         ],
         env = env,
         capture_output = True,
@@ -88,9 +94,10 @@ def test_studio_registers_an_unknown_engine_before_listing(configured, registry_
         check = True,
         timeout = 30,
     )
-    engines = json.loads(result.stdout.splitlines()[-1])
+    engines, references = json.loads(result.stdout.splitlines()[-1])
     assert {"vllm", "sglang", "strata", "tabbyapi"} <= engines.keys()
     assert engines.get(entry["id"]) == (entry["name"] if configured else None)
+    assert references == ({"vllm": "BETA", "next-engine": "Preview"} if configured else {})
 
 
 @pytest.mark.parametrize(
@@ -142,19 +149,20 @@ def github_registries(monkeypatch, tmp_path):
 
 def test_community_registry_lifecycle(monkeypatch, entry, registry_file, github_registries):
     official, stored = github_registries
-    path = registry_file(entry)
+    path = registry_file(entry, builtins = [{"id": "vllm", "badge": "BETA"}])
     text = path.read_text(encoding = "utf-8")
     # Both remote sources can publish the same recipe ID without masking either install.
     monkeypatch.setattr(remote, "_download", lambda _: text)
     local = engine_registry.load_registry(engine_registry.LocalRegistrySource(path), set())
-    remote.SERVER_ENGINES.update(local)
+    remote.SERVER_ENGINES.update(local.engines)
     remote._load(official)
     remote.change_community(url = "https://github.com/Test/Community.git/")
     catalog = remote.catalog()
     assert catalog["official"]["status"] == "ready"
+    assert catalog["official"]["builtins"] == {"vllm": "BETA"}
     assert catalog["community"] == [{
         "id": "test:community", "name": "test/community",
-        "url": "https://github.com/test/community", "status": "ready",
+        "url": "https://github.com/test/community", "status": "ready", "builtins": {"vllm": "BETA"},
     }]
     assert set(next(iter(stored.values()))) == {"test/community", remote.OFFICIAL_REPOSITORY}
     matching = [engine for engine in remote.SERVER_ENGINES.values() if engine.name == entry["name"]]
@@ -262,10 +270,15 @@ def test_github_reads_only_the_default_branch_manifest(monkeypatch, status):
 def test_recipe_changes_require_installing_the_new_recipe(registry_file, entry, monkeypatch):
     path = registry_file(entry)
     source = engine_registry.LocalRegistrySource(path)
-    first = engine_registry.load_registry(source, set())[entry["id"]]
+    first = engine_registry.load_registry(source, set()).engines[entry["id"]]
+    entry["badge"] = "Preview"
+    registry_file(entry)
+    labeled = engine_registry.load_registry(source, set()).engines[entry["id"]]
+    assert labeled.badge == "Preview"
+    assert labeled.digest() == first.digest()
     entry["launch"]["argv"].append("--new-option")
     registry_file(entry)
-    updated = engine_registry.load_registry(source, set())[entry["id"]]
+    updated = engine_registry.load_registry(source, set()).engines[entry["id"]]
     assert first.version == updated.version
     assert first.digest() != updated.digest()
     monkeypatch.setitem(engine_registry.SERVER_ENGINES, updated.id, updated)
@@ -281,7 +294,7 @@ def test_recipe_defines_readiness_and_context_fields(registry_file, entry):
         "context_field": ["runtime", "context_length"],
     }
     source = engine_registry.LocalRegistrySource(registry_file(entry))
-    engine = engine_registry.load_registry(source, set())[entry["id"]]
+    engine = engine_registry.load_registry(source, set()).engines[entry["id"]]
     ready = {"runtime": {"state": "ready", "context_length": 8192}}
     assert engine.health_path == "/status"
     assert not engine.ready({"runtime": {"state": "loading"}}, None)
@@ -299,7 +312,7 @@ def test_manifest_can_supply_its_own_commands_and_flags(registry_file, entry, mo
         {"kind": "command", "argv": ["${install_dir}/custom-launcher", "check"]},
     ]
     source = engine_registry.LocalRegistrySource(registry_file(entry))
-    engine = engine_registry.load_registry(source, set())[entry["id"]]
+    engine = engine_registry.load_registry(source, set()).engines[entry["id"]]
     monkeypatch.setattr(engine_install, "_uv_executable", lambda: "uv")
     monkeypatch.setattr(engine_install, "package_link_mode", lambda _: "copy")
     monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [("580.1", "8.6")])
@@ -350,13 +363,13 @@ def test_selects_supported_variant_and_keeps_its_launch_after_restart(
     monkeypatch.setattr(engine_registry_recipes.platform, "machine", lambda: "AMD64")
     monkeypatch.setattr(engine_install, "gpu_platform", lambda: "cuda")
     monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [[driver, "8.6"]])
-    engine = engine_registry.load_registry(source, set())[entry["id"]]
+    engine = engine_registry.load_registry(source, set()).engines[entry["id"]]
     commands = []
     engine.install(tmp_path, lambda argv, **_: commands.append(argv), lambda *_: None)
     assert commands[0][-4:] == [f"https://example.test/{variant}", "a" * 64, "zip", tmp_path]
     assert engine.nvidia_support_reason([["617.42", "7.5"]])
 
-    reloaded = engine_registry.load_registry(source, set())[entry["id"]]
+    reloaded = engine_registry.load_registry(source, set()).engines[entry["id"]]
     launch = Launch(tmp_path, "/a model", "model", 1234, "test-secret", 4096, [0], tmp_path)
     assert reloaded.command(launch).argv == [f"{variant}-launcher", "1234"]
     reloaded.check_installed({"path": tmp_path}, "cuda", [0])

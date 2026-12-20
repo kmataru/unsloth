@@ -230,7 +230,7 @@ def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tm
         yaml.safe_dump({"schema_version": 2, "engines": [entry]}),
         encoding = "utf-8",
     )
-    engines = engine_registry.load_registry(engine_registry.LocalRegistrySource(registry), set())
+    engines = engine_registry.load_registry(engine_registry.LocalRegistrySource(registry), set()).engines
     registered = engines["registry-engine"]
     monkeypatch.setitem(engine_specs.SERVER_ENGINES, registered.id, registered)
     monkeypatch.setitem(engine_install.ENGINE_NAMES, registered.id, registered.name)

@@ -92,6 +92,39 @@ test("settings separate built-in engines and group registry engines by source ID
   assert.deepEqual(groupEnginesByRegistry([VLLM]), { builtIn: [VLLM], registries: [] });
 });
 
+test("registry references reuse installed engines and keep badges scoped to the source", () => {
+  const freeToken = row({
+    engine: "freetoken",
+    badge: "Preview",
+    registry_source: { id: "local", name: "Local registry" },
+  });
+  const unavailable = row({ engine: "sglang", installed: false, installed_version: null });
+  const official = {
+    id: "official",
+    name: "org/repository",
+    url: "https://github.com/org/repository",
+    status: "ready" as const,
+    builtins: { vllm: "Stable", sglang: "BETA", tabbyapi: "ALPHA", freetoken: "Ignored" },
+  };
+  const { builtIn, registries } = groupEnginesByRegistry([VLLM, TABBY, unavailable, freeToken], {
+    local_status: "ready",
+    local_builtins: { vllm: "BETA", "unknown-engine": "Future" },
+    official,
+    community: [],
+  });
+  assert.deepEqual(builtIn, [VLLM, TABBY, unavailable]);
+  const localRows = registries.find((group) => group.source.id === "local")?.engines;
+  assert.deepEqual(localRows?.map((row) => [row.engine, row.badge]), [
+    ["vllm", "BETA"], ["freetoken", "Preview"],
+  ]);
+  const officialRows = registries.find((group) => group.source.id === "official")?.engines;
+  assert.deepEqual(officialRows?.map((row) => [row.engine, row.installed, row.badge]), [
+    ["vllm", true, "Stable"], ["sglang", false, "BETA"], ["tabbyapi", true, "ALPHA"],
+  ]);
+  assert.equal(officialRows?.[0].installed_version, VLLM.installed_version);
+  assert.equal(officialRows?.[0].job, VLLM.job);
+});
+
 test("an engine is listed under the name the API gives it", () => {
   assert.equal(engineDisplayName("tabbyapi", [VLLM, TABBY]), "ExLlamaV3");
   assert.equal(engineDisplayName("vllm", [VLLM, TABBY]), "vLLM");

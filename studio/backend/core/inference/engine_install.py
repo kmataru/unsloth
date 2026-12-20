@@ -1325,6 +1325,7 @@ def status(engine: str) -> dict:
     return {
         "engine": engine,
         "name": ENGINE_NAMES[engine],
+        "badge": server.badge if server is not None else None,
         "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
         "formats": list(server.formats) if server is not None else ["safetensors"],
         "version": wanted["version"],

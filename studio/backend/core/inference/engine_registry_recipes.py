@@ -64,6 +64,7 @@ class RecipeEngine(ServerEngine):
         self._variants = {variant.id: variant for variant in entry.variants}
         self.id = entry.id
         self.name = entry.name
+        self.badge = entry.badge
         self.version = entry.version
         self.formats = tuple(entry.formats)
         self.single_gpu = entry.single_gpu
@@ -71,7 +72,7 @@ class RecipeEngine(ServerEngine):
         self.uses_selected_gpus = entry.gpu_selection != "automatic"
         self.picks_context = bool(entry.readiness.context_field)
         self.health_path = entry.readiness.path
-        payload = json.dumps(entry.model_dump(mode = "json", exclude = {"name"}), sort_keys = True)
+        payload = json.dumps(entry.model_dump(mode = "json", exclude = {"name", "badge"}), sort_keys = True)
         self._digest = hashlib.sha256(payload.encode()).hexdigest()
 
     def digest(self) -> str:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from string import Template
 from typing import Annotated, Literal, Protocol
@@ -22,6 +22,7 @@ REGISTRY_ENV = "UNSLOTH_ENGINE_REGISTRY"
 _MAX_REGISTRY_BYTES = 256 * 1024
 _LOG = logging.getLogger(__name__)
 local_registry_status = "unconfigured"
+local_registry_builtins: dict[str, str | None] = {}
 
 
 class RegistrySource(Protocol):
@@ -62,6 +63,9 @@ class _Schema(BaseModel):
 
 
 _Slug = Annotated[str, StringConstraints(pattern = r"^[a-z][a-z0-9-]{0,62}$")]
+_Badge = Annotated[str, StringConstraints(
+    strip_whitespace = True, min_length = 1, max_length = 24, pattern = r"^[^\x00-\x1f\x7f]+$",
+)]
 _Text = Annotated[str, StringConstraints(min_length = 1, pattern = r"^[^\x00]+$")]
 _EnvValue = Annotated[str, StringConstraints(pattern = r"^[^\x00]*$")]
 _EnvName = Annotated[str, StringConstraints(pattern = r"^[A-Za-z_][A-Za-z0-9_]*$")]
@@ -178,6 +182,7 @@ class Readiness(_Schema):
 class EngineEntry(_Schema):
     id: _Slug
     name: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
+    badge: _Badge | None = None
     version: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
     formats: Annotated[list[_Slug], Field(min_length = 1)]
     reject_quantizations: list[_Slug] = Field(default_factory = list)
@@ -206,18 +211,30 @@ class EngineEntry(_Schema):
         return self
 
 
+class BuiltinEngineReference(_Schema):
+    id: _Slug
+    badge: _Badge | None = None
+
+
 class _Registry(_Schema):
     schema_version: Annotated[int, Field(ge = 2, le = 2)]
     engines: list[EngineEntry]
+    builtins: list[BuiltinEngineReference] = Field(default_factory = list)
 
 
-def load_registry(source: RegistrySource, reserved_ids: set[str]) -> dict[str, ServerEngine]:
+@dataclass(frozen = True)
+class RegistryContents:
+    engines: dict[str, ServerEngine] = field(default_factory = dict)
+    builtins: dict[str, str | None] = field(default_factory = dict)
+
+
+def load_registry(source: RegistrySource, reserved_ids: set[str]) -> RegistryContents:
     return parse_registry(source.read(), source.info, reserved_ids)
 
 
 def parse_registry(
     text: str, info: EngineRegistrySource, reserved_ids: set[str]
-) -> dict[str, ServerEngine]:
+) -> RegistryContents:
     from .engine_registry_recipes import RecipeEngine
 
     data = yaml.load(text, Loader = _RegistryLoader)
@@ -235,16 +252,22 @@ def parse_registry(
         engine = RecipeEngine(entry)
         engine.registry_source = info
         engines[entry.id] = engine
-    return engines
+    references: dict[str, str | None] = {}
+    for reference in registry.builtins:
+        if reference.id in references or reference.id in engines:
+            raise ValueError(f"Duplicate inference engine ID: {reference.id}.")
+        # A reference may name an engine that only exists in a newer Studio.
+        references[reference.id] = reference.badge
+    return RegistryContents(engines, references)
 
 
 def load_configured_registry() -> None:
-    global local_registry_status
+    global local_registry_status, local_registry_builtins
     path = os.environ.get(REGISTRY_ENV, "").strip()
     if not path:
         return
     try:
-        engines = load_registry(
+        contents = load_registry(
             LocalRegistrySource(Path(path)),
             set(SERVER_ENGINES) | set(STACK_ENGINES) | {"auto", "default"},
         )
@@ -257,5 +280,6 @@ def load_configured_registry() -> None:
         _LOG.warning("Could not load %s at %s. Check the registry file: %s", REGISTRY_ENV, path, detail)
         local_registry_status = "error"
         return
-    SERVER_ENGINES.update(engines)
+    SERVER_ENGINES.update(contents.engines)
+    local_registry_builtins = contents.builtins
     local_registry_status = "ready"
