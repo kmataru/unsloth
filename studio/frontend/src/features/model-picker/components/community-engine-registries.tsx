@@ -142,7 +142,7 @@ export function CommunityEngineRegistries({
                   aria-label={`${t("managedEngines.removeRegistry")} ${registry.name}`}
                   onClick={() => openEditor({ action: "remove", registry })}
                 >
-                  {t("managedEngines.remove")}
+                  {t("managedEngines.removeRegistry")}
                 </Button>
               </>
             )}
@@ -211,7 +211,7 @@ export function CommunityEngineRegistries({
                   variant={edit?.action === "remove" ? "destructive" : "dark"}
                 >
                   {edit?.action === "remove"
-                    ? t("managedEngines.remove")
+                    ? t("managedEngines.removeRegistry")
                     : t("common.save")}
                 </Button>
               </DialogFooter>
