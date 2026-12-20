@@ -1316,10 +1316,12 @@ def status(engine: str) -> dict:
             pass
     wanted = profile(engine)
     server = SERVER_ENGINES.get(engine)
+    source = server.registry_source if server is not None else None
     reason = support_reason(engine, wait = False)
     return {
         "engine": engine,
         "name": ENGINE_NAMES[engine],
+        "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
         "formats": list(server.formats) if server is not None else ["safetensors"],
         "version": wanted["version"],
         "installed_version": info.get("version") if info else None,

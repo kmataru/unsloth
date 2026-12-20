@@ -20,6 +20,7 @@ const {
 } = await import("../src/lib/managed-engine.ts");
 const {
   enginesForModel,
+  groupEnginesByRegistry,
   hasPrecisionChoice,
   isEngineReady,
   precisionAfterEngineSwitch,
@@ -73,6 +74,22 @@ const VLLM = row({
   engine: "vllm",
   name: "vLLM",
   precisions: ["auto", "bf16", "fp8"],
+});
+
+test("settings separate built-in engines and group registry engines by source ID", () => {
+  const local = { id: "local", name: "Local registry" };
+  const community = { id: "community", name: "Community registry" };
+  const freeToken = row({ engine: "freetoken", registry_source: local });
+  const other = row({ engine: "other", registry_source: community });
+  const seppia = row({ engine: "seppia", registry_source: { ...local } });
+  assert.deepEqual(groupEnginesByRegistry([VLLM, freeToken, other, seppia, TABBY]), {
+    builtIn: [VLLM, TABBY],
+    registries: [
+      { source: local, engines: [freeToken, seppia] },
+      { source: community, engines: [other] },
+    ],
+  });
+  assert.deepEqual(groupEnginesByRegistry([VLLM]), { builtIn: [VLLM], registries: [] });
 });
 
 test("an engine is listed under the name the API gives it", () => {

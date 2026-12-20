@@ -15,6 +15,7 @@ export type InferenceEngine = InferenceEngineId;
 export interface EngineStatus {
   engine: ManagedEngineId;
   name?: string;
+  registry_source?: { id: string; name: string } | null;
   formats?: string[];
   version: string;
   installed_version: string | null;
@@ -42,6 +43,31 @@ export interface EngineStatus {
     /** Epoch seconds the last attempt ended; null while one runs, absent from older backends. */
     finished_at?: number | null;
   };
+}
+
+export function groupEnginesByRegistry(engines: readonly EngineStatus[]) {
+  const builtIn: EngineStatus[] = [];
+  const registries = new Map<
+    string,
+    {
+      source: NonNullable<EngineStatus["registry_source"]>;
+      engines: EngineStatus[];
+    }
+  >();
+  for (const engine of engines) {
+    const source = engine.registry_source;
+    if (!source) {
+      builtIn.push(engine);
+      continue;
+    }
+    const group = registries.get(source.id);
+    if (group) {
+      group.engines.push(engine);
+    } else {
+      registries.set(source.id, { source, engines: [engine] });
+    }
+  }
+  return { builtIn, registries: [...registries.values()] };
 }
 
 export function isEngineReady(engine: EngineStatus | undefined): boolean {

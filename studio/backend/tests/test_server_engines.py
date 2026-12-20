@@ -234,6 +234,7 @@ def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tm
     registered = engines["registry-engine"]
     monkeypatch.setitem(engine_specs.SERVER_ENGINES, registered.id, registered)
     monkeypatch.setitem(engine_install.ENGINE_NAMES, registered.id, registered.name)
+    assert engine_install.status(fake.id)["registry_source"] is None
     def unexpected_gpu(*args, **kwargs):
         pytest.fail("The engine's recipe does not require Studio GPU selection.")
 
@@ -242,7 +243,9 @@ def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tm
     monkeypatch.setattr(managed_engine, "_child_cuda_mask", unexpected_gpu)
 
     assert registered.id in engine_specs.managed_engine_ids()
-    assert engine_install.status(registered.id)["name"] == "Registry Engine"
+    status = engine_install.status(registered.id)
+    assert status["name"] == "Registry Engine"
+    assert status["registry_source"] == {"id": "local", "name": "Local registry"}
     assert _install(registered.id)["state"] == "success"
     model = tmp_path / "model"
     model.mkdir()

@@ -40,12 +40,19 @@ class Command:
 INSTALLED_MARKER = ".unsloth-engine"
 
 
+@dataclass(frozen = True)
+class EngineRegistrySource:
+    id: str
+    name: str
+
+
 class ServerEngine:
     id = ""
     name = ""
     # False: the user runs this engine; Studio never installs or loads it.
     managed = True
     version = ""
+    registry_source: EngineRegistrySource | None = None
     formats: tuple = ()
     systems: tuple = ("Linux",)
     gpu_platforms: tuple = ("cuda",)

@@ -714,6 +714,8 @@ export const en = {
     inUse: "Unload the model before repairing, restoring or removing its engine.",
     title: "More engines",
     description: "Extra engines for GPUs (Beta). They may run models faster, especially for batched inference. Install here, then choose in model's run settings.",
+    registryTitle: "Registry engines",
+    localRegistry: "Local registry",
     picker: "Inference engine",
     strataFullInstall: "Strata requires the full install of Unsloth.",
     useLlamaCpp: "Use llama.cpp",

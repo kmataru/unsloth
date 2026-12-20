@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Select,
   SelectContent,
@@ -15,6 +16,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useIsAccountOwner } from "@/features/auth";
+import { RAISED_SURFACE } from "@/features/library/surface";
 import { FullInstallDialog } from "@/features/settings/components/full-install-dialog";
 import { useFullInstallUpgrade } from "@/hooks/use-full-install-upgrade";
 import { SettingsRow } from "@/features/settings/components/settings-row";
@@ -42,6 +44,7 @@ import {
   type InferenceEngine,
   changeEngine,
   enginesForModel,
+  groupEnginesByRegistry,
   precisionAfterEngineSwitch,
   isEngineReady,
   supportsPrecision,
@@ -386,6 +389,11 @@ export function InferenceEnginesSection({
   const t = useT();
   const isOwner = useIsAccountOwner();
   const { engines, error } = useEngines();
+  const { builtIn, registries } = groupEnginesByRegistry(engines);
+  const [selectedRegistry, setSelectedRegistry] = useState("");
+  const activeRegistry =
+    registries.find(({ source }) => source.id === selectedRegistry) ??
+    registries[0];
   const engineNote = (engine: EngineStatus) => {
     const installed = engine.installed
       ? t("managedEngines.installed", {
@@ -407,29 +415,62 @@ export function InferenceEnginesSection({
     }
     return installed ?? blocked;
   };
-  const rows = (
-    <>
-      {error && <p role="alert">{error}</p>}
-      {engines.map((engine) => (
-        <SettingsRow
-          key={engine.engine}
-          label={nameOf(engine)}
-          badge={<EngineStageBadge engine={engine.engine} />}
-          description={engineNote(engine)}
-        >
-          <EngineInstall engine={engine} management={true} />
-        </SettingsRow>
-      ))}
-    </>
+  const renderRow = (engine: EngineStatus) => (
+    <SettingsRow
+      key={engine.engine}
+      label={nameOf(engine)}
+      badge={<EngineStageBadge engine={engine.engine} />}
+      description={engineNote(engine)}
+    >
+      <EngineInstall engine={engine} management={true} />
+    </SettingsRow>
   );
   return (
-    <SettingsSection
-      ref={ref}
-      title={t("managedEngines.title")}
-      description={t("managedEngines.description")}
-    >
-      {rows}
-    </SettingsSection>
+    <>
+      <SettingsSection
+        ref={ref}
+        title={t("managedEngines.title")}
+        description={t("managedEngines.description")}
+      >
+        {error && <p role="alert">{error}</p>}
+        {builtIn.map(renderRow)}
+      </SettingsSection>
+      {activeRegistry && (
+        <SettingsSection title={t("managedEngines.registryTitle")}>
+          <Tabs
+            value={activeRegistry.source.id}
+            onValueChange={setSelectedRegistry}
+          >
+            <TabsList
+              unstyled
+              aria-label={t("managedEngines.registryTitle")}
+              className="flex flex-wrap justify-start gap-1"
+            >
+              {registries.map(({ source }) => (
+                <TabsTrigger
+                  key={source.id}
+                  value={source.id}
+                  className="h-9 shrink-0 flex-none px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
+                  indicatorClassName={cn(
+                    RAISED_SURFACE,
+                    "rounded-full dark:bg-accent",
+                  )}
+                >
+                  {source.id === "local"
+                    ? t("managedEngines.localRegistry")
+                    : source.name}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            {registries.map(({ source, engines }) => (
+              <TabsContent key={source.id} value={source.id}>
+                {engines.map(renderRow)}
+              </TabsContent>
+            ))}
+          </Tabs>
+        </SettingsSection>
+      )}
+    </>
   );
 }
 

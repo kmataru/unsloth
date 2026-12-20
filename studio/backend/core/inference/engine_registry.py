@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from .engine_specs import SERVER_ENGINES, STACK_ENGINES, ServerEngine
+from .engine_specs import SERVER_ENGINES, STACK_ENGINES, EngineRegistrySource, ServerEngine
 
 REGISTRY_ENV = "UNSLOTH_ENGINE_REGISTRY"
 _MAX_REGISTRY_BYTES = 256 * 1024
@@ -24,12 +24,16 @@ _LOG = logging.getLogger(__name__)
 
 
 class RegistrySource(Protocol):
+    @property
+    def info(self) -> EngineRegistrySource: ...
+
     def read(self) -> str: ...
 
 
 @dataclass(frozen = True)
 class LocalRegistrySource:
     path: Path
+    info = EngineRegistrySource(id = "local", name = "Local registry")
 
     def read(self) -> str:
         with self.path.expanduser().open("rb") as source:
@@ -221,7 +225,9 @@ def load_registry(source: RegistrySource, reserved_ids: set[str]) -> dict[str, S
             len(entry.id) == 4 and entry.id[:3] in {"com", "lpt"} and entry.id[-1].isdigit()
         ):
             raise ValueError(f"Inference engine ID cannot be used as a directory: {entry.id}.")
-        engines[entry.id] = RecipeEngine(entry)
+        engine = RecipeEngine(entry)
+        engine.registry_source = source.info
+        engines[entry.id] = engine
     return engines
 
 
