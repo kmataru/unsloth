@@ -482,8 +482,9 @@ def validate_model(
     parallel_requests = None,
 ) -> dict:
     """Check plain metadata before releasing the previous resident model."""
-    if engine in SERVER_ENGINES:
-        options = _validate_server_model(SERVER_ENGINES[engine], config, hf_token)
+    server = SERVER_ENGINES.get(engine)
+    if server is not None:
+        options = _validate_server_model(server, config, hf_token)
         if engine == "strata":
             # Always sent: Strata keeps an earlier Off unless told auto.
             options["mtp"] = mtp
@@ -1090,6 +1091,7 @@ class ManagedEngine:
                 info = installed(self.engine)
                 if info is None:
                     raise RuntimeError("The selected engine is no longer installed.")
+                self.server = SERVER_ENGINES.get(self.engine)
                 if not can_restore_recipe(self.engine, info):
                     raise RuntimeError("The engine recipe changed. Update the engine in Settings.")
                 port = _free_port(_PORT_LIMIT if self.engine == "sglang" else None)

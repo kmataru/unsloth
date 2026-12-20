@@ -20,7 +20,7 @@ def _server_engine_log_families() -> dict:
         from core.inference.engine_specs import SERVER_ENGINES
     except Exception:
         return {}
-    return {name: (f"logs/{name}", f"{name}-*.log") for name in SERVER_ENGINES}
+    return {name: (f"logs/{name}", f"{name}-*.log") for name in SERVER_ENGINES.copy()}
 
 
 MANAGED_ENGINE_LOG_FAMILIES = {

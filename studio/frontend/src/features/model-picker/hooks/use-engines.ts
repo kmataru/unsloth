@@ -2,7 +2,13 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 import { useEffect, useState } from "react";
-import { type EngineStatus, listEngines, changeEngine } from "../api/engines";
+import {
+  type EngineRegistries,
+  type EngineStatus,
+  changeEngine,
+  listEngineCatalog,
+  listEngines,
+} from "../api/engines";
 
 import {
   startExternalJob,
@@ -14,8 +20,13 @@ import { startVisibilityPoll } from "@/features/hub/download-manager/visibility-
 import { engineDisplayName } from "../../../lib/managed-engine.ts";
 import { enginePollDelayMs } from "./engine-poll-delay";
 
-export function useEngines(enabled = true, background = false) {
+export function useEngines(
+  enabled = true,
+  background = false,
+  includeRegistries = false,
+) {
   const [engines, setEngines] = useState<EngineStatus[]>([]);
+  const [registries, setRegistries] = useState<EngineRegistries | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     if (!enabled) return;
@@ -23,7 +34,10 @@ export function useEngines(enabled = true, background = false) {
     let installing = false;
     const refresh = async () => {
       try {
-        const result = await listEngines();
+        const catalog = includeRegistries
+          ? await listEngineCatalog()
+          : { engines: await listEngines(), registries: null };
+        const result = catalog.engines;
         if (!disposed) {
           installing = result.some((engine) => engine.job.state === "running");
           for (const engine of result) {
@@ -57,6 +71,7 @@ export function useEngines(enabled = true, background = false) {
             }
           }
           setEngines(result);
+          setRegistries(catalog.registries);
           setError("");
         }
       } catch (err) {
@@ -84,6 +99,6 @@ export function useEngines(enabled = true, background = false) {
       poller.stop();
       window.removeEventListener("studio-engines-changed", changed);
     };
-  }, [enabled, background]);
-  return { engines, error };
+  }, [enabled, background, includeRegistries]);
+  return { engines, error, registries };
 }

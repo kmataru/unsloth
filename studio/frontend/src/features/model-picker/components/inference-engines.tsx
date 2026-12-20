@@ -40,6 +40,7 @@ import {
 } from "@/lib/managed-engine";
 import {
   type EngineStatus,
+  type GitHubEngineRegistry,
   hasPrecisionChoice,
   type InferenceEngine,
   changeEngine,
@@ -51,6 +52,7 @@ import {
   wslNoticeKey,
 } from "../api/engines";
 import { useEngines } from "../hooks/use-engines";
+import { CommunityEngineRegistries } from "./community-engine-registries";
 
 const nameOf = (engine: EngineStatus) =>
   engineDisplayName(engine.engine, [engine]);
@@ -385,15 +387,13 @@ function EngineStageBadge({
 
 export function InferenceEnginesSection({
   ref,
-}: { ref?: Ref<HTMLElement> } = {}) {
+  manageCommunity = false,
+}: { ref?: Ref<HTMLElement>; manageCommunity?: boolean } = {}) {
   const t = useT();
   const isOwner = useIsAccountOwner();
-  const { engines, error } = useEngines();
-  const { builtIn, registries } = groupEnginesByRegistry(engines);
-  const [selectedRegistry, setSelectedRegistry] = useState("");
-  const activeRegistry =
-    registries.find(({ source }) => source.id === selectedRegistry) ??
-    registries[0];
+  const { engines, error, registries } = useEngines(true, false, true);
+  const { builtIn, registries: groups } = groupEnginesByRegistry(engines);
+  const enginesIn = (id: string) => groups.find(({ source }) => source.id === id)?.engines ?? [];
   const engineNote = (engine: EngineStatus) => {
     const installed = engine.installed
       ? t("managedEngines.installed", {
@@ -425,6 +425,28 @@ export function InferenceEnginesSection({
       <EngineInstall engine={engine} management={true} />
     </SettingsRow>
   );
+  const catalogMessage = (message: string) => (
+    <p className="py-2 text-xs text-muted-foreground">{message}</p>
+  );
+  const renderRegistry = (registry: GitHubEngineRegistry, showName = false) => {
+    const rows = enginesIn(registry.id);
+    const status = registry.status;
+    return (
+      <div key={registry.id} className="border-border/60 py-2 not-first:border-t">
+        {showName && <h3 className="text-sm font-medium">{registry.name}</h3>}
+        <a href={registry.url} target="_blank" rel="noreferrer"
+          className="break-all text-xs text-muted-foreground hover:underline">
+          {registry.url}
+        </a>
+        {status === "loading" && catalogMessage(t("managedEngines.registryLoading"))}
+        {status === "error" && catalogMessage(t("managedEngines.registryUnavailable"))}
+        {status === "cached" && catalogMessage(t("managedEngines.registryCached"))}
+        {status === "ready" && rows.length === 0 && catalogMessage(t("managedEngines.registryEmpty"))}
+        {rows.map(renderRow)}
+      </div>
+    );
+  };
+  const localRows = enginesIn("local");
   return (
     <>
       <SettingsSection
@@ -435,41 +457,57 @@ export function InferenceEnginesSection({
         {error && <p role="alert">{error}</p>}
         {builtIn.map(renderRow)}
       </SettingsSection>
-      {activeRegistry && (
-        <SettingsSection title={t("managedEngines.registryTitle")}>
-          <Tabs
-            value={activeRegistry.source.id}
-            onValueChange={setSelectedRegistry}
-          >
+      <SettingsSection title={t("managedEngines.registryTitle")}>
+          <Tabs defaultValue="local">
             <TabsList
               unstyled
               aria-label={t("managedEngines.registryTitle")}
               className="flex flex-wrap justify-start gap-1"
             >
-              {registries.map(({ source }) => (
+              {([
+                ["local", t("managedEngines.localRegistry")],
+                ["official", t("managedEngines.officialRegistry")],
+                ["community", t("managedEngines.communityRegistry")],
+              ] as const).map(([id, label]) => (
                 <TabsTrigger
-                  key={source.id}
-                  value={source.id}
+                  key={id}
+                  value={id}
                   className="h-9 shrink-0 flex-none px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
                   indicatorClassName={cn(
                     RAISED_SURFACE,
                     "rounded-full dark:bg-accent",
                   )}
                 >
-                  {source.id === "local"
-                    ? t("managedEngines.localRegistry")
-                    : source.name}
+                  {label}
                 </TabsTrigger>
               ))}
             </TabsList>
-            {registries.map(({ source, engines }) => (
-              <TabsContent key={source.id} value={source.id}>
-                {engines.map(renderRow)}
-              </TabsContent>
-            ))}
+            <TabsContent value="local">
+              {localRows.map(renderRow)}
+              {localRows.length === 0 && catalogMessage(t(
+                !registries
+                  ? "managedEngines.registryLoading"
+                  : registries.local_status === "unconfigured"
+                    ? "managedEngines.localRegistryUnconfigured"
+                    : registries.local_status === "error"
+                      ? "managedEngines.localRegistryUnavailable"
+                      : "managedEngines.registryEmpty",
+              ))}
+            </TabsContent>
+            <TabsContent value="official">
+              {registries
+                ? renderRegistry(registries.official)
+                : catalogMessage(t("managedEngines.registryLoading"))}
+            </TabsContent>
+            <TabsContent value="community">
+              {registries?.community.map((source) => renderRegistry(source, true))}
+              {(!registries || registries.community.length === 0) && catalogMessage(t(
+                registries ? "managedEngines.noCommunityRegistries" : "managedEngines.registryLoading",
+              ))}
+            </TabsContent>
           </Tabs>
-        </SettingsSection>
-      )}
+      </SettingsSection>
+      {manageCommunity && <CommunityEngineRegistries registries={registries?.community ?? null} />}
     </>
   );
 }

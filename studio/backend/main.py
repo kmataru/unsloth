@@ -1128,6 +1128,13 @@ async def lifespan(app: FastAPI):
     app.state.llama_cpp_freshness = None
     _start_llama_cpp_probes_if_enabled(app)
 
+    try:
+        from core.inference.remote_engine_registries import start as _start_engine_registries
+
+        _start_engine_registries()
+    except Exception as exc:
+        _lifespan_log.warning("could not load inference engine registries: %s", exc)
+
     # Embeddings stay cold until ingestion or retrieval actually requests vectors.
     _start_helper_precache_if_enabled()
 

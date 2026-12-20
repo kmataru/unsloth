@@ -11,6 +11,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -19,6 +20,7 @@ from core.inference import (
     engine_registry,
     engine_registry_recipes,
     engine_release_archive,
+    remote_engine_registries as remote,
 )
 from core.inference.engine_specs import Launch
 
@@ -123,6 +125,138 @@ def test_duplicate_registry_fields_fail(registry_file, entry):
         file.write("schema_version: 2\n")
     with pytest.raises(ValueError, match = "Duplicate registry field"):
         engine_registry.load_registry(engine_registry.LocalRegistrySource(path), set())
+
+
+@pytest.fixture
+def github_registries(monkeypatch, tmp_path):
+    official = remote.GithubRegistry(remote.OFFICIAL_REPOSITORY)
+    monkeypatch.setattr(remote, "_sources", {official.id: official})
+    monkeypatch.setattr(remote, "SERVER_ENGINES", remote.SERVER_ENGINES.copy())
+    monkeypatch.setattr(engine_install, "SERVER_ENGINES", remote.SERVER_ENGINES)
+    monkeypatch.setattr(engine_install, "ENGINE_NAMES", engine_install.ENGINE_NAMES.copy())
+    monkeypatch.setattr(engine_install, "engine_root", lambda: tmp_path)
+    stored = {}
+    monkeypatch.setattr(remote, "upsert_app_settings", lambda values, **_: stored.update(values))
+    return official, stored
+
+
+def test_community_registry_lifecycle(monkeypatch, entry, registry_file, github_registries):
+    official, stored = github_registries
+    path = registry_file(entry)
+    text = path.read_text(encoding = "utf-8")
+    # Both remote sources can publish the same recipe ID without masking either install.
+    monkeypatch.setattr(remote, "_download", lambda _: text)
+    local = engine_registry.load_registry(engine_registry.LocalRegistrySource(path), set())
+    remote.SERVER_ENGINES.update(local)
+    remote._load(official)
+    remote.change_community(url = "https://github.com/Test/Community.git/")
+    catalog = remote.catalog()
+    assert catalog["official"]["status"] == "ready"
+    assert catalog["community"] == [{
+        "id": "test:community", "name": "test/community",
+        "url": "https://github.com/test/community", "status": "ready",
+    }]
+    assert set(next(iter(stored.values()))) == {"test/community", remote.OFFICIAL_REPOSITORY}
+    matching = [engine for engine in remote.SERVER_ENGINES.values() if engine.name == entry["name"]]
+    assert len({engine.id for engine in matching}) == 3
+    assert {engine.registry_source.id for engine in matching} == {"local", "official", "test:community"}
+    community = next(engine for engine in matching if engine.registry_source.id == "test:community")
+    assert engine_install.profile(community.id)["server"] is community
+    assert engine_install.ENGINE_NAMES[community.id] == entry["name"]
+    with engine_install.engine_lease(community.id, exclusive = True, wait = 0):
+        with pytest.raises(remote.RegistryConflict, match = "wait for installations"):
+            remote.change_community(source_id = "test:community")
+    monkeypatch.setattr(engine_install, "installed", lambda _: {"version": "2026-preview"})
+    with pytest.raises(remote.RegistryConflict, match = "Remove the installed engines"):
+        remote.change_community(source_id = "test:community")
+    monkeypatch.setattr(engine_install, "installed", lambda _: None)
+    with pytest.raises(remote.RegistryConflict, match = "already configured"):
+        remote.change_community(url = "https://github.com/test/community")
+    remote.change_community(source_id = "test:community", url = "https://github.com/test/replacement")
+    assert community.id not in remote.SERVER_ENGINES
+    assert remote.catalog()["community"][0]["id"] == "test:replacement"
+    remote.change_community(source_id = "test:replacement")
+    assert remote.catalog()["community"] == []
+    assert set(next(iter(stored.values()))) == {remote.OFFICIAL_REPOSITORY}
+
+
+def test_registry_falls_back_to_last_valid_recipes_and_rejects_bad_edit(
+    monkeypatch, registry_file, entry, github_registries,
+):
+    official, _ = github_registries
+    text = registry_file(entry).read_text(encoding = "utf-8")
+    cached = remote.GithubRegistry(official.repository, text = text)
+    remote._sources[cached.id] = cached
+    monkeypatch.setattr(remote, "_download", lambda _: "invalid: yaml")
+    remote._load(cached)
+    assert remote.catalog()["official"]["status"] == "cached"
+    assert any(engine.registry_source and engine.registry_source.id == "official"
+               for engine in remote.SERVER_ENGINES.values())
+    with pytest.raises(remote.RegistryUnavailable, match = "registry schema"):
+        remote.change_community(url = "https://github.com/test/invalid")
+    assert remote.catalog()["community"] == []
+
+
+def test_community_registry_routes_require_owner(monkeypatch, github_registries):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from routes import engines
+    from utils.account_context import AccountContext, run_as
+
+    app = FastAPI()
+    app.include_router(engines.router, prefix = "/api/engines")
+    app.dependency_overrides[engines.get_current_subject] = lambda: "test-account"
+    monkeypatch.setattr(engines, "_reap_crashed_engine", lambda: None)
+    monkeypatch.setattr(engines, "managed_engine_ids", lambda: ())
+    monkeypatch.setattr(remote, "_download", lambda _: "schema_version: 2\nengines: []\n")
+    client = TestClient(app)
+    catalog_url = "/api/engines?include_registries=true"
+    community_url = "/api/engines/registries/community"
+    body = {"url": "https://github.com/test/community"}
+    viewer = AccountContext("viewer", "viewer")
+
+    assert client.get("/api/engines").json() == []
+    assert run_as(viewer, client.get, catalog_url).json()["registries"]["community"] == []
+    assert run_as(viewer, client.post, community_url, json = body).status_code == 403
+    assert client.post(community_url, json = body).status_code == 204
+    assert client.get(catalog_url).json()["registries"]["community"][0]["id"] == "test:community"
+    item_url = f"{community_url}/test%3Acommunity"
+    replacement = {"url": "https://github.com/test/replacement"}
+    assert run_as(viewer, client.put, item_url, json = replacement).status_code == 403
+    assert run_as(viewer, client.delete, item_url).status_code == 403
+    assert client.put(item_url, json = replacement).status_code == 204
+    assert client.delete(f"{community_url}/test%3Areplacement").status_code == 204
+    assert client.get(catalog_url).json()["registries"]["community"] == []
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com.evil.example/user/repo",
+    "https://github.com/user/repo/tree/main",
+    "https://github.com/user/..",
+    "https://user@github.com/user/repo",
+    "http://github.com/user/repo",
+])
+def test_community_registry_rejects_non_repository_urls(url):
+    with pytest.raises(ValueError):
+        remote._repository(url)
+
+
+@pytest.mark.parametrize("status", [200, 302, 404])
+def test_github_reads_only_the_default_branch_manifest(monkeypatch, status):
+    def handle(request):
+        assert str(request.url) == "https://raw.githubusercontent.com/test/community/HEAD/engines.yaml"
+        return httpx.Response(status, stream = httpx.ByteStream(b"schema_version: 2"), headers = {
+            "Location": "https://example.test/other",
+        })
+
+    with httpx.Client(transport = httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(remote.httpx, "stream", client.stream)
+        if status == 200:
+            assert remote._download("test/community") == "schema_version: 2"
+        else:
+            with pytest.raises(remote.RegistryUnavailable):
+                remote._download("test/community")
 
 
 def test_recipe_changes_require_installing_the_new_recipe(registry_file, entry, monkeypatch):

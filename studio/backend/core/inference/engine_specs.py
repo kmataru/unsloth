@@ -155,11 +155,13 @@ STACK_ENGINES = ("vllm", "sglang")
 
 
 def is_managed_engine(name: Any) -> bool:
-    return isinstance(name, str) and (name in STACK_ENGINES or name in managed_server_engines())
+    return isinstance(name, str) and (
+        name in STACK_ENGINES or bool((engine := SERVER_ENGINES.get(name)) and engine.managed)
+    )
 
 
 def managed_server_engines() -> dict:
-    return {name: engine for name, engine in SERVER_ENGINES.items() if engine.managed}
+    return {name: engine for name, engine in SERVER_ENGINES.copy().items() if engine.managed}
 
 
 def managed_engine_ids() -> tuple:
@@ -191,7 +193,7 @@ def engine_names() -> dict[str, str]:
 
 def identify(probe: Callable[[str], Any]) -> Optional[ServerEngine]:
     seen: dict[str, Any] = {}
-    for engine in SERVER_ENGINES.values():
+    for engine in SERVER_ENGINES.copy().values():
         if not engine.fingerprint:
             continue
         path, matches = engine.fingerprint

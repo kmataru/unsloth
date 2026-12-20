@@ -12,6 +12,19 @@ import {
 } from "../../../lib/managed-engine.ts";
 
 export type InferenceEngine = InferenceEngineId;
+export interface GitHubEngineRegistry {
+  id: string;
+  name: string;
+  url: string;
+  status: "loading" | "ready" | "cached" | "error";
+}
+
+export interface EngineRegistries {
+  local_status: "unconfigured" | "ready" | "error";
+  official: GitHubEngineRegistry;
+  community: GitHubEngineRegistry[];
+}
+
 export interface EngineStatus {
   engine: ManagedEngineId;
   name?: string;
@@ -147,6 +160,41 @@ export async function listEngines(): Promise<EngineStatus[]> {
   const engines: EngineStatus[] = await response.json();
   rememberEngineNames(engines);
   return engines;
+}
+
+export async function listEngineCatalog(): Promise<{
+  engines: EngineStatus[];
+  registries: EngineRegistries;
+}> {
+  const response = await authFetch("/api/engines?include_registries=true");
+  if (!response.ok) {
+    throw new Error(
+      await readFastApiError(response, "Could not read the engine registries"),
+    );
+  }
+  const catalog = await response.json();
+  rememberEngineNames(catalog.engines);
+  return catalog;
+}
+
+export async function changeCommunityRegistry(
+  id: string | null,
+  url: string | null,
+): Promise<void> {
+  const path = id === null ? "" : `/${encodeURIComponent(id)}`;
+  const response = await authFetch(`/api/engines/registries/community${path}`, {
+    method: url === null ? "DELETE" : id === null ? "POST" : "PUT",
+    ...(url === null ? {} : {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(
+      await readFastApiError(response, "Could not change the community registry"),
+    );
+  }
+  window.dispatchEvent(new Event("studio-engines-changed"));
 }
 
 export async function changeEngine(

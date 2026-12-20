@@ -345,8 +345,9 @@ def requirements(engine: str) -> Path:
 
 
 def profile_digest(engine: str) -> str:
-    if engine in SERVER_ENGINES:
-        return SERVER_ENGINES[engine].digest()
+    server = SERVER_ENGINES.get(engine)
+    if server is not None:
+        return server.digest()
     return hashlib.sha256(requirements(engine).read_bytes()).hexdigest()
 
 
@@ -895,8 +896,8 @@ def support_reason(
 ) -> str | None:
     from . import wsl_host
 
-    if engine in SERVER_ENGINES:
-        server = SERVER_ENGINES[engine]
+    server = SERVER_ENGINES.get(engine)
+    if server is not None:
         gpu = gpu_platform()
         reason = server.support_reason(gpu)
         if reason:
@@ -1186,7 +1187,8 @@ def engine_lease(
     wait: float = 1.0,
 ):
     """``wait=0`` for status probes: real takers retry so a probe's instant hold never fails them."""
-    profile(engine)
+    if engine not in PROFILES and engine not in SERVER_ENGINES:
+        raise RuntimeError("The selected engine is no longer available.")
     lock, unlock = _file_lock()
 
     root = engine_root()
@@ -1204,6 +1206,8 @@ def engine_lease(
                     ) from None
                 time.sleep(0.05)
         try:
+            if engine not in PROFILES and engine not in SERVER_ENGINES:
+                raise RuntimeError("The selected engine is no longer available.")
             yield
         finally:
             unlock(handle)

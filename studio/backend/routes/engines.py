@@ -5,9 +5,10 @@
 
 import asyncio
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from auth import policy
 from auth.authentication import get_current_subject
-from core.inference import engine_install
+from core.inference import engine_install, remote_engine_registries
 from core.inference.engine_specs import EngineName, managed_engine_ids
 
 Engine = EngineName
@@ -24,12 +25,47 @@ def _reap_crashed_engine() -> None:
 
 
 @router.get("")
-async def list_engines():
+async def list_engines(include_registries: bool = False):
     def rows():
         _reap_crashed_engine()
-        return [engine_install.status(name) for name in managed_engine_ids()]
+        with remote_engine_registries.registry_lock:
+            registries = remote_engine_registries.catalog() if include_registries else None
+            engines = [engine_install.status(name) for name in managed_engine_ids()]
+            return {"engines": engines, "registries": registries} if include_registries else engines
 
     return await asyncio.to_thread(rows)
+
+
+class CommunityRegistryLink(BaseModel):
+    url: str = Field(min_length = 1, max_length = 256)
+
+
+async def _change_community(*, source_id: str | None = None, url: str | None = None):
+    try:
+        await asyncio.to_thread(remote_engine_registries.change_community, source_id = source_id, url = url)
+    except remote_engine_registries.RegistryConflict as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    except remote_engine_registries.RegistryUnavailable as exc:
+        raise HTTPException(status_code = 422, detail = str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code = 404, detail = "Community registry not found.") from exc
+
+
+@router.post("/registries/community", status_code = 204, dependencies = [Depends(policy.require_owner)])
+async def add_community_registry(payload: CommunityRegistryLink):
+    await _change_community(url = payload.url)
+
+
+@router.put("/registries/community/{source_id}", status_code = 204, dependencies = [Depends(policy.require_owner)])
+async def update_community_registry(source_id: str, payload: CommunityRegistryLink):
+    await _change_community(source_id = source_id, url = payload.url)
+
+
+@router.delete("/registries/community/{source_id}", status_code = 204, dependencies = [Depends(policy.require_owner)])
+async def remove_community_registry(source_id: str):
+    await _change_community(source_id = source_id)
 
 
 @router.post("/{engine}/install", dependencies = [Depends(policy.require_owner)])

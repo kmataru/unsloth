@@ -21,6 +21,7 @@ from .engine_specs import SERVER_ENGINES, STACK_ENGINES, EngineRegistrySource, S
 REGISTRY_ENV = "UNSLOTH_ENGINE_REGISTRY"
 _MAX_REGISTRY_BYTES = 256 * 1024
 _LOG = logging.getLogger(__name__)
+local_registry_status = "unconfigured"
 
 
 class RegistrySource(Protocol):
@@ -211,9 +212,15 @@ class _Registry(_Schema):
 
 
 def load_registry(source: RegistrySource, reserved_ids: set[str]) -> dict[str, ServerEngine]:
+    return parse_registry(source.read(), source.info, reserved_ids)
+
+
+def parse_registry(
+    text: str, info: EngineRegistrySource, reserved_ids: set[str]
+) -> dict[str, ServerEngine]:
     from .engine_registry_recipes import RecipeEngine
 
-    data = yaml.load(source.read(), Loader = _RegistryLoader)
+    data = yaml.load(text, Loader = _RegistryLoader)
     if isinstance(data, dict) and data.get("schema_version") == 1:
         raise ValueError("Registry schema 1 is obsolete. Use the schema 2 registry file.")
     registry = _Registry.model_validate(data)
@@ -226,12 +233,13 @@ def load_registry(source: RegistrySource, reserved_ids: set[str]) -> dict[str, S
         ):
             raise ValueError(f"Inference engine ID cannot be used as a directory: {entry.id}.")
         engine = RecipeEngine(entry)
-        engine.registry_source = source.info
+        engine.registry_source = info
         engines[entry.id] = engine
     return engines
 
 
 def load_configured_registry() -> None:
+    global local_registry_status
     path = os.environ.get(REGISTRY_ENV, "").strip()
     if not path:
         return
@@ -247,5 +255,7 @@ def load_configured_registry() -> None:
             else str(exc)
         )
         _LOG.warning("Could not load %s at %s. Check the registry file: %s", REGISTRY_ENV, path, detail)
+        local_registry_status = "error"
         return
     SERVER_ENGINES.update(engines)
+    local_registry_status = "ready"

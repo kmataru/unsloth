@@ -1376,7 +1376,7 @@ export function ResourcesTab() {
 
       <LlamaBackendSection />
       <EngineVersionsSection />
-      <InferenceEnginesSection ref={enginesRef} />
+      <InferenceEnginesSection ref={enginesRef} manageCommunity />
 
       <SettingsSection
         ref={storageSectionRef}
