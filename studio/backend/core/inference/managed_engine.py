@@ -210,7 +210,7 @@ def _card_numbers(name: str, platform: str, gpu_ids: list[int]) -> list[int]:
     return list(gpu_ids)
 
 
-def _validate_load_gpus(engine, request, server) -> tuple[list[int], list[int]]:
+def _validate_load_gpus(engine, request, server, *, wsl_recipe = False) -> tuple[list[int], list[int]]:
     def support(gpu_id = None):
         if server is not None and server is not SERVER_ENGINES.get(engine):
             return support_reason(engine, gpu_id, server = server)
@@ -242,7 +242,7 @@ def _validate_load_gpus(engine, request, server) -> tuple[list[int], list[int]]:
         raise ValueError("Unsloth has no GPU it can assign to this engine.")
     if server is not None and server.single_gpu and len(gpu_ids) > 1:
         raise ValueError(f"{server.name} runs on one GPU. Select a single GPU.")
-    if server is not None and server.sets_device_mask and profile(engine)["platform"] == "rocm":
+    if server is not None and server.sets_device_mask and not wsl_recipe and profile(engine)["platform"] == "rocm":
         # Before the support checks below, so they read the card the engine will run on.
         usable = _windows_rows_matching_hip()
         if usable and not request.gpu_ids:
@@ -283,7 +283,7 @@ def _validate_load_gpus(engine, request, server) -> tuple[list[int], list[int]]:
         reason = support(checked)
         if reason:
             raise ValueError(f"GPU {gpu_id}: {reason}")
-    if server is not None and server.sets_device_mask:
+    if server is not None and server.sets_device_mask and not wsl_recipe:
         # Refused here, before the resident model is unloaded.
         _card_numbers(server.name, profile(engine)["platform"], gpu_ids)
     return gpu_ids, physical_gpu_ids
@@ -296,7 +296,10 @@ def validate_load(engine: str, request) -> list[int]:
     info = installed(engine)
     recipe = installed_server(engine, info) if info and server is not None and server.requires_recipe_match else None
     server = recipe or server
-    gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server)
+    if info and info.get("guest_path"):
+        gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server, wsl_recipe = True)
+    else:
+        gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server)
     if not info:
         raise ValueError(
             f"Install {ENGINE_NAMES[engine]} in Settings > System > Inference engines first."
@@ -1118,7 +1121,17 @@ class ManagedEngine:
                 self.thought_template = (options or {}).get("thought_template")
                 stdin = None
                 cwd = None
-                if self.server is not None:
+                wsl_recipe = bool(info.get("guest_path"))
+                if wsl_recipe:
+                    command, child_env = self._recipe_wsl_command(
+                        info, env, gpu_ids, options, model, model_path, port, cancel_event
+                    )
+                    child_env["WSL_UTF8"] = "1"
+                    if child_env.get("HF_TOKEN"):
+                        secrets_to_redact += (child_env["HF_TOKEN"],)
+                    stdin = subprocess.PIPE
+                    self._guest_environment = info["guest_path"]
+                elif self.server is not None:
                     command, child_env, cwd = self._server_command(
                         info, env, gpu_ids, options, model, model_path, port, cancel_event
                     )
@@ -1268,11 +1281,17 @@ class ManagedEngine:
                         continue
                     # The port was released before the engine binds it: probe (with the key) only our own listener.
                     port_number = int(self.base_url.rsplit(":", 1)[1])
-                    if not (
-                        self.server is not None
-                        and self._workdir is not None
-                        and self.server.owns_listener(self._workdir, port_number)
-                    ) and not LlamaCppBackend._health_listener_is_ours(self.process, port_number):
+                    if wsl_recipe:
+                        from .wsl_host import recipe_owns_listener
+
+                        owns_listener = recipe_owns_listener(self._workdir, port_number)
+                    else:
+                        owns_listener = (
+                            self.server is not None
+                            and self._workdir is not None
+                            and self.server.owns_listener(self._workdir, port_number)
+                        ) or LlamaCppBackend._health_listener_is_ours(self.process, port_number)
+                    if not owns_listener:
                         self._cancel.wait(0.25)
                         continue
                     try:
@@ -1338,10 +1357,17 @@ class ManagedEngine:
         self.served_template = template if isinstance(template, str) and template.strip() else None
         return True
 
-    def _server_command(self, info, env, gpu_ids, options, model, model_path, port, cancel_event):
+    def _create_workdir(self) -> Path:
         import tempfile
 
         from .engine_install import engine_root
+
+        runs = engine_root() / self.engine / "run"
+        runs.mkdir(mode = 0o700, parents = True, exist_ok = True)
+        self._workdir = Path(tempfile.mkdtemp(prefix = "start-", dir = runs))
+        return self._workdir
+
+    def _server_command(self, info, env, gpu_ids, options, model, model_path, port, cancel_event):
         from utils.native_path_leases import child_env_without_native_path_secret
 
         child_env = {k: v for k, v in env.items() if not k.startswith(("PYTHON", "UV_", "PIP_"))}
@@ -1379,9 +1405,7 @@ class ManagedEngine:
             local = self._local_snapshot(model, env, options)
         if self._cancel.is_set() or (cancel_event is not None and cancel_event.is_set()):
             raise RuntimeError("Model load cancelled")
-        runs = engine_root() / self.engine / "run"
-        runs.mkdir(mode = 0o700, parents = True, exist_ok = True)
-        self._workdir = Path(tempfile.mkdtemp(prefix = "start-", dir = runs))
+        self._create_workdir()
         # Studio's mask renumbers the selection from zero.
         picked = list(gpu_ids or [0]) if self.server.uses_selected_gpus else []
         launch_gpus = list(range(len(picked)))
@@ -1406,6 +1430,75 @@ class ManagedEngine:
         )
         child_env.update(command.env)
         return [str(part) for part in command.argv], child_env, command.cwd
+
+    def _recipe_wsl_command(self, info, env, gpu_ids, options, model, model_path, port, cancel_event):
+        from . import wsl_host
+        from .engine_specs import INSTALLED_MARKER
+        from hub.utils.hf_tokens import _HF_TOKEN_ENV_KEYS
+
+        guest_dir = info["guest_path"]
+        try:
+            wsl_host.guest(["test", "-f", f"{guest_dir}/{INSTALLED_MARKER}"], timeout = 120)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("The installed WSL engine is unavailable. Repair it in Settings.") from exc
+        local = model_path or self._local_snapshot(model, env, options)
+        if self._cancel.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            raise RuntimeError("Model load cancelled")
+        model_path = wsl_host.to_guest_path(local)
+        workdir = self._create_workdir()
+        guest_workdir = wsl_host.to_guest_path(workdir)
+        rocm = info.get("platform") == "rocm"
+        guest_env = {
+            "PATH": f"{guest_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib",
+            "PYTHONNOUSERSITE": "1",
+            "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            "LIBRARY_PATH": "/usr/lib/wsl/lib",
+            "HF_HOME": f"{wsl_host.GUEST_ROOT}/hf",
+            **(wsl_host.rocm_environment() if rocm else {}),
+            **({"HF_ENDPOINT": env["HF_ENDPOINT"]} if env.get("HF_ENDPOINT") else {}),
+            **({"HF_HUB_OFFLINE": "1"} if _offline(env) else {}),
+        }
+        devices = []
+        if self.server.uses_selected_gpus:
+            picked = list(gpu_ids or [0])
+            devices = picked if rocm else wsl_host.guest_gpu_indices(picked)
+            if not self.server.sets_device_mask:
+                mask = ",".join(map(str, devices))
+                guest_env["CUDA_VISIBLE_DEVICES"] = mask
+                if rocm:
+                    guest_env["HIP_VISIBLE_DEVICES"] = mask
+                devices = list(range(len(devices)))
+        command = self.server.command(
+            Launch(
+                env_path = Path(info["path"]),
+                model_path = model_path,
+                served_name = model,
+                port = port,
+                key = self.key,
+                context = self.context,
+                gpu_ids = devices,
+                workdir = workdir,
+            ),
+            guest_dir = guest_dir,
+            guest_work_dir = guest_workdir,
+        )
+        secrets = {
+            key: env[key]
+            for key in (*_HF_TOKEN_ENV_KEYS, "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
+            if env.get(key)
+        }
+        if not any(key in secrets for key in _HF_TOKEN_ENV_KEYS):
+            token = _token_file_token(env)
+            if token:
+                secrets["HF_TOKEN"] = token
+        if command.auth_env:
+            secrets[command.auth_env] = command.env.pop(command.auth_env)
+        return wsl_host.recipe_command(
+            workdir / "recipe-launch.json", command.argv, guest_workdir,
+            {**guest_env, **command.env}, secrets = secrets,
+            withhold = tuple(key.upper() for key in _HF_TOKEN_ENV_KEYS if key not in secrets),
+            track_listener = True,
+        )
 
     def _local_snapshot(self, model, env, options) -> str:
         import glob
@@ -1622,7 +1715,8 @@ class ManagedEngine:
                     # Closing the pipe asks the launcher to stop its managed server.
                     try:
                         self.process.stdin.close()
-                        self.process.wait(timeout = self.server.stop_timeout if self.server else 15)
+                        timeout = 15 if self._guest_environment or self.server is None else self.server.stop_timeout
+                        self.process.wait(timeout = timeout)
                         graceful = True
                     except (OSError, subprocess.TimeoutExpired):
                         pass

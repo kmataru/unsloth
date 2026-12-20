@@ -34,6 +34,7 @@ class Command:
     argv: list
     env: dict = field(default_factory = dict)
     cwd: Optional[str] = None
+    auth_env: Optional[str] = None
 
 
 # Written last, so an interrupted install never has it.

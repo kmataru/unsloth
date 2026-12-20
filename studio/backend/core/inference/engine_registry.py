@@ -159,6 +159,7 @@ class VariantMatch(_Schema):
 
 class RecipeVariant(_Schema):
     id: _Slug
+    target: Literal["native", "wsl2"] = "native"
     match: VariantMatch = Field(default_factory = VariantMatch)
     install: list[Annotated[CommandStep | ArchiveStep, Field(discriminator = "kind")]] = Field(
         default_factory = list
@@ -202,6 +203,11 @@ class EngineEntry(_Schema):
                 raise ValueError(f"Recipe variant {variant.id} needs a launch command.")
             if variant.match.requires_nvidia and variant.match.gpu_platform != "cuda":
                 raise ValueError("NVIDIA requirements require gpu_platform: cuda.")
+            if variant.target == "wsl2" and (
+                variant.match.system not in (None, "Windows")
+                or variant.match.architecture not in (None, "x86_64")
+            ):
+                raise ValueError("A WSL2 recipe targets a Windows x86_64 host.")
             if self.gpu_selection == "automatic" and variant.match.gpu_platform:
                 raise ValueError("Automatic GPU selection does not use Studio GPU requirements.")
             if self.gpu_selection == "automatic" and (

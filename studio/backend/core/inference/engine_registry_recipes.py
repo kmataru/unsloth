@@ -49,7 +49,7 @@ def _json_field(value, path):
     return value
 
 
-def _command(spec: RecipeCommand, values: dict[str, str], cwd: Path) -> Command:
+def _command(spec: RecipeCommand, values: dict[str, str], cwd: Path | str) -> Command:
     return Command(
         [Template(arg).substitute(values) for arg in spec.argv],
         env = {key: Template(value).substitute(values) for key, value in spec.env.items()},
@@ -73,7 +73,11 @@ class RecipeEngine(ServerEngine):
         self.uses_selected_gpus = entry.gpu_selection != "automatic"
         self.picks_context = bool(entry.readiness.context_field)
         self.health_path = entry.readiness.path
-        payload = json.dumps(entry.model_dump(mode = "json", exclude = {"name", "badge"}), sort_keys = True)
+        data = entry.model_dump(mode = "json", exclude = {"name", "badge"})
+        for variant in data["variants"]:
+            if variant["target"] == "native":
+                del variant["target"]  # Keep the digest of existing native installations.
+        payload = json.dumps(data, sort_keys = True)
         self._digest = hashlib.sha256(payload.encode()).hexdigest()
 
     def digest(self) -> str:
@@ -112,6 +116,15 @@ class RecipeEngine(ServerEngine):
         arch = _ARCHITECTURES.get(machine, machine)
         for variant in self._variants.values():
             match = variant.match
+            if variant.target == "wsl2":
+                from .wsl_host import native_machine
+
+                if system != "Windows" or native_machine() != "x86_64":
+                    continue
+                # The guest path is x64 even if a different host interpreter is on PATH.
+                if match.gpu_platform in (None, gpu_platform):
+                    yield variant
+                continue
             if (
                 match.system in (None, system)
                 and match.architecture in (None, arch)
@@ -119,17 +132,23 @@ class RecipeEngine(ServerEngine):
             ):
                 yield variant
 
+    def select_variant(self, gpu_platform: str, rows = ()) -> RecipeVariant | None:
+        return next((v for v in self._host_variants(gpu_platform) if _nvidia_matches(v, rows)), None)
+
+    def offers_wsl(self) -> bool:
+        return any(variant.target == "wsl2" for variant in self._variants.values())
+
     def support_reason(self, gpu_platform: str) -> str | None:
         if not any(self._host_variants(gpu_platform)):
             return f"{self.name} has no recipe for this operating system, architecture, and GPU platform."
         return None
 
     def nvidia_support_reason(self, rows: list) -> str | None:
-        if not any(_nvidia_matches(variant, rows) for variant in self._host_variants("cuda")):
+        if self.select_variant("cuda", rows) is None:
             return f"No {self.name} recipe matches the NVIDIA driver and GPU compute capability."
         return None
 
-    def _installed_variant(self, path: Path) -> RecipeVariant:
+    def installed_variant(self, path: Path) -> RecipeVariant:
         try:
             variant = self._variants[(path / _VARIANT_MARKER).read_text(encoding = "utf-8").strip()]
         except (OSError, ValueError, KeyError) as exc:
@@ -139,71 +158,84 @@ class RecipeEngine(ServerEngine):
     def check_installed(self, info: dict, gpu_platform: str, physical_gpu_ids: list[int]) -> None:
         from .engine_install import _driver_rows
 
-        variant = self._installed_variant(Path(info["path"]))
+        variant = self.installed_variant(Path(info["path"]))
         if variant not in self._host_variants(gpu_platform) or (
+            (variant.target == "wsl2") != (info.get("host") == "wsl")
+        ) or (
             variant.match.requires_nvidia
             and any(not _nvidia_matches(variant, _driver_rows(gpu) or ()) for gpu in physical_gpu_ids)
         ):
             raise ValueError(f"The installed {self.name} variant does not support this host or GPU selection.")
 
-    def _common_values(self, env_path: Path) -> dict[str, str]:
+    def _common_values(self, env_path: Path | str, *, wsl = False) -> dict[str, str]:
+        from .wsl_host import RECIPE_PYTHON
+
         return {
             "install_dir": str(env_path),
-            "python": sys.executable,
+            "python": RECIPE_PYTHON if wsl else sys.executable,
             "version": self.version,
-            "exe_suffix": ".exe" if platform.system() == "Windows" else "",
+            "exe_suffix": ".exe" if not wsl and platform.system() == "Windows" else "",
         }
 
-    def install(self, env_path, run, progress):
+    def install(self, env_path, run, progress, *, variant = None, guest_dir = None):
         from .engine_install import _driver_rows, _uv_executable, gpu_platform, package_link_mode
 
-        gpu = gpu_platform()
-        rows = (_driver_rows(None) or ()) if self.uses_selected_gpus and gpu == "cuda" else ()
-        variant = next((v for v in self._host_variants(gpu) if _nvidia_matches(v, rows)), None)
+        if variant is None:
+            gpu = gpu_platform()
+            rows = (_driver_rows(None) or ()) if self.uses_selected_gpus and gpu == "cuda" else ()
+            variant = self.select_variant(gpu, rows)
         if variant is None:
             raise RuntimeError(f"No {self.name} install recipe matches this host.")
 
         class InstallValues(dict):
             def __missing__(self, key):
                 if key == "uv":
+                    if guest_dir is not None:
+                        from .wsl_host import GUEST_ROOT
+                        return f"{GUEST_ROOT}/bin/uv"
                     executable = _uv_executable()
                     if not executable:
                         raise RuntimeError("uv is unavailable. Repair the Unsloth installation and retry.")
                     return executable
                 if key == "link_mode":
-                    return package_link_mode(env_path)
+                    return "hardlink" if guest_dir is not None else package_link_mode(env_path)
                 raise KeyError(key)
 
-        values = InstallValues(self._common_values(env_path))
+        archive_script = Path(__file__).with_name("engine_release_archive.py")
+        install_dir = guest_dir or env_path
+        if guest_dir is not None:
+            from .wsl_host import to_guest_path
+            archive_script = to_guest_path(archive_script)
+        values = InstallValues(self._common_values(install_dir, wsl = guest_dir is not None))
         for step in variant.install:
             if isinstance(step, ArchiveStep):
                 progress("downloading", f"Downloading {self.name} ({variant.id})")
                 run(
                     [
-                        sys.executable,
+                        values["python"],
                         "-I",
-                        Path(__file__).with_name("engine_release_archive.py"),
+                        archive_script,
                         step.url,
                         step.sha256,
                         step.format,
-                        env_path,
+                        install_dir,
                     ],
-                    cwd = str(env_path),
+                    cwd = str(install_dir),
                 )
             else:
                 progress("installing", f"Installing {self.name} ({variant.id})")
-                command = _command(step, values, env_path)
+                command = _command(step, values, install_dir)
                 run(command.argv, cwd = command.cwd, env = command.env)
         # A variant can launch a different binary, so keep its ID with this staged install.
         (env_path / _VARIANT_MARKER).write_text(variant.id, encoding = "utf-8")
         self.remember_recipe(env_path)
 
-    def command(self, launch: Launch) -> Command:
-        variant = self._installed_variant(launch.env_path)
+    def command(self, launch: Launch, *, guest_dir = None, guest_work_dir = None) -> Command:
+        variant = self.installed_variant(launch.env_path)
         spec = variant.launch or self._entry.launch
         values = {
-            **self._common_values(launch.env_path),
-            "work_dir": str(launch.workdir),
+            **self._common_values(guest_dir or launch.env_path, wsl = guest_dir is not None),
+            "work_dir": str(guest_work_dir or launch.workdir),
             "host": "127.0.0.1",
             "port": str(launch.port),
             "model_path": launch.model_path,
@@ -212,9 +244,10 @@ class RecipeEngine(ServerEngine):
             "gpu_ids": ",".join(map(str, launch.gpu_ids)),
             "gpu_id": str(launch.gpu_ids[0]) if launch.gpu_ids else "",
         }
-        command = _command(spec, values, launch.workdir)
+        command = _command(spec, values, values["work_dir"])
         if spec.auth_env:
             command.env[spec.auth_env] = launch.key
+            command.auth_env = spec.auth_env
         return command
 
     def ready(self, health, get) -> bool:

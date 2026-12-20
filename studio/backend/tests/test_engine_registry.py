@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -20,7 +21,9 @@ from core.inference import (
     engine_registry,
     engine_registry_recipes,
     engine_release_archive,
+    managed_engine,
     remote_engine_registries as remote,
+    wsl_host,
 )
 from core.inference.engine_specs import Launch
 
@@ -413,6 +416,134 @@ def test_selects_supported_variant_and_keeps_its_launch_after_restart(
     monkeypatch.setattr(engine_install, "_driver_rows", lambda _: [["617.42", "7.5"]])
     with pytest.raises(ValueError, match = "GPU selection"):
         reloaded.check_installed({"path": tmp_path}, "cuda", [0])
+
+
+@pytest.mark.parametrize("match", [{"system": "Linux"}, {"architecture": "arm64"}])
+def test_wsl_variant_rejects_an_incompatible_host_match(entry, match):
+    entry["variants"] = [{"id": "guest", "target": "wsl2", "match": match}]
+    with pytest.raises(ValueError, match = "Windows x86_64"):
+        engine_registry.EngineEntry.model_validate(entry)
+
+
+def test_wsl_recipe_targets_windows_x64_and_preserves_native_digests(entry, monkeypatch):
+    native = engine_registry.EngineEntry.model_validate(entry)
+    old_schema = native.model_dump(mode = "json", exclude = {"name", "badge"})
+    del old_schema["variants"][0]["target"]
+    digest = hashlib.sha256(json.dumps(old_schema, sort_keys = True).encode()).hexdigest()
+    assert engine_registry_recipes.RecipeEngine(native).digest() == digest
+
+    entry["variants"][0]["target"] = "wsl2"
+    recipe = engine_registry_recipes.RecipeEngine(engine_registry.EngineEntry.model_validate(entry))
+    monkeypatch.setattr(engine_registry_recipes.platform, "system", lambda: "Linux")
+    assert recipe.select_variant("cuda") is None
+    monkeypatch.setattr(engine_registry_recipes.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(wsl_host, "native_machine", lambda: "arm64")
+    assert recipe.select_variant("cuda") is None
+    monkeypatch.setattr(wsl_host, "native_machine", lambda: "x86_64")
+    assert recipe.select_variant("cuda").target == "wsl2"
+    assert recipe.digest() != digest
+
+
+def test_wsl_recipe_install_launch_and_rollback(entry, tmp_path, monkeypatch):
+    entry["variants"] = [{
+        "id": "guest",
+        "target": "wsl2",
+        "install": [
+            {"kind": "archive", "url": "https://example.test/guest", "format": "zip", "sha256": "a" * 64},
+            {"kind": "command", "argv": ["${uv}", "venv", "--python", "${python}", "${install_dir}"],
+             "env": {"COPY_MODE": "${link_mode}"}},
+        ],
+        "launch": {
+            **entry["launch"],
+            "argv": ["${install_dir}/custom-launcher${exe_suffix}", "${work_dir}", *entry["launch"]["argv"][1:]],
+        },
+    }]
+    recipe = engine_registry_recipes.RecipeEngine(engine_registry.EngineEntry.model_validate(entry))
+    key = recipe.id
+    for module, name, value in (
+        (engine_registry_recipes.platform, "system", lambda: "Windows"),
+        (wsl_host, "active", lambda: True),
+        (wsl_host, "native_machine", lambda: "x86_64"),
+        (wsl_host, "support_reason", lambda: None),
+        (wsl_host, "prepare", lambda *_: None),
+        (wsl_host, "prepare_recipe_runner", lambda: None),
+        (wsl_host, "ensure_build_tools", lambda *_: None),
+        (wsl_host, "summary", lambda: {"state": "ready"}),
+        (wsl_host, "wsl_exe", lambda: "fake-wsl.exe"),
+        (wsl_host, "distro_ready", lambda: True),
+        (wsl_host, "guest_gpu_indices", lambda ids: [i + 2 for i in ids]),
+        (engine_install, "engine_root", lambda: tmp_path),
+        (engine_install, "gpu_platform", lambda: "cuda"),
+        (engine_install, "_driver_rows", lambda *_, **__: [["617.42", "8.6"]]),
+        (engine_install, "_record_manifest", lambda _: None),
+        (engine_install, "_jobs", {}),
+    ):
+        monkeypatch.setattr(module, name, value)
+    monkeypatch.setitem(engine_install.SERVER_ENGINES, key, recipe)
+    monkeypatch.setitem(engine_install.ENGINE_NAMES, key, recipe.name)
+    monkeypatch.setenv("WSLENV", "HF_TOKEN/u")
+    monkeypatch.setenv("HF_TOKEN", "host-only-token")
+    monkeypatch.setattr(managed_engine, "_token_file_token", lambda _: None)
+
+    mounted = {}
+    calls = []
+    commands = []
+
+    def mount(path):
+        guest_path = "/mnt/test/" + Path(path).as_posix().lstrip("/")
+        mounted[guest_path] = Path(path)
+        return guest_path
+
+    def run(_engine, argv, _cancel, *, env, stdin_pipe):
+        assert stdin_pipe
+        assert argv[0] == "fake-wsl.exe"
+        assert env["WSL_UTF8"] == "1"
+        commands.append(json.loads(mounted[argv[-1]].read_text(encoding = "utf-8")))
+
+    monkeypatch.setattr(wsl_host, "to_guest_path", mount)
+    monkeypatch.setattr(wsl_host, "guest", lambda argv, **_: calls.append(argv))
+    monkeypatch.setattr(engine_install, "_run", run)
+
+    assert engine_install.support_reason(key) is None
+    with monkeypatch.context() as blocked:
+        blocked.setattr(wsl_host, "support_reason", lambda: "Virtualization is unavailable")
+        assert engine_install.support_reason(key) == "Virtualization is unavailable"
+    engine_install._install_server(key, threading.Event(), recipe)
+    first = engine_install.installed(key)
+    guest = first["guest_path"]
+    assert first["host"] == "wsl"
+    assert not (Path(first["path"]) / "recipe-install.json").exists()
+    assert commands[0][0][:2] == ["/usr/bin/python3", "-I"]
+    assert commands[0][0][2].endswith("/engine_release_archive.py")
+    assert commands[0][0][-1] == guest == commands[0][1]
+    assert commands[1][0] == ["/opt/unsloth/bin/uv", "venv", "--python", "/usr/bin/python3", guest]
+    assert commands[1][2]["COPY_MODE"] == "hardlink"
+    assert engine_install.status(key)["host"] == "wsl"
+    recipe.check_installed(first, "cuda", [3])
+
+    runtime = managed_engine.ManagedEngine(key)
+    model = tmp_path / "model with spaces.gguf"
+    argv, env = runtime._recipe_wsl_command(first, {}, [3], {}, "model", model, 8899, None)
+    descriptor = mounted[argv[-1]].read_text(encoding = "utf-8")
+    launch, cwd, guest_env = json.loads(descriptor)
+    assert launch[:2] == [guest + "/custom-launcher", cwd]
+    assert launch[-4:] == ["--checkpoint", mount(model), "--devices", "5"]
+    assert "CUDA_VISIBLE_DEVICES" not in guest_env
+    assert runtime.key not in descriptor and runtime.key not in argv
+    assert env["CUSTOM_SERVER_KEY"] == runtime.key
+    assert "CUSTOM_SERVER_KEY/u" in env["WSLENV"]
+    assert "HF_TOKEN" not in env and "HF_TOKEN/u" not in env["WSLENV"]
+
+    engine_install._install_server(key, threading.Event(), recipe)
+    second = engine_install.installed(key)
+    assert second["guest_path"] != guest
+    assert "guest_path" not in second["previous"]
+    engine_install.rollback(key)
+    assert engine_install.installed(key)["guest_path"] == guest
+    assert ["test", "-f", guest + "/.unsloth-engine"] in calls
+    engine_install.remove(key)
+    assert engine_install.installed(key) is None
+    assert ["rm", "-rf", f"/opt/unsloth/engines/{key}", f"/opt/unsloth/cache/{key}"] in calls
 
 
 @pytest.mark.parametrize("archive_format", ["zip", "tar.xz"])

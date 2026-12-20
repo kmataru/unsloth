@@ -98,6 +98,8 @@ def rocm_environment() -> dict[str, str]:
 _PREPARE_LOCK = threading.Lock()
 MIN_BUILD = 19044  # Windows 10 21H2: first build with CUDA in WSL2.
 GUEST_ROOT = "/opt/unsloth"
+RECIPE_PYTHON = "/usr/bin/python3"
+_RECIPE_RUNNER = f"{GUEST_ROOT}/bin/run-recipe.py"
 _CREATE_NO_WINDOW = 0x08000000
 
 # systemd off: nothing else runs, so the distro starts in about a second and idles cleanly.
@@ -126,6 +128,35 @@ if kill -0 -$child 2>/dev/null; then
   kill -TERM -$child 2>/dev/null; sleep 5; kill -KILL -$child 2>/dev/null
 fi
 exit $status
+"""
+
+# Transport a recipe as data so Windows argument parsing never sees its
+# multiline scripts, quoted flags, or environment values.
+_RECIPE_SOURCE = """import json, os, re, subprocess, sys
+from pathlib import Path
+
+mode, filename = sys.argv[1:3]
+descriptor = Path(filename)
+group_file = descriptor.with_suffix('.pid')
+if mode == 'listen':
+    group = int(group_file.read_text())
+    listeners = subprocess.check_output(
+        ['ss', '-H', '-ltnp', 'sport', '=', ':' + sys.argv[3]], text=True,
+    )
+    groups = set()
+    for listener in listeners.splitlines():
+        owners = re.findall(r'pid=([0-9]+)', listener)
+        if not owners:
+            sys.exit(1)
+        groups.update(os.getpgid(int(pid)) for pid in owners)
+    sys.exit(0 if groups == {group} else 1)
+
+with descriptor.open(encoding="utf-8") as source:
+    argv, cwd, env = json.load(source)
+os.chdir(cwd)
+if mode == 'launch':
+    group_file.write_text(str(os.getpgrp()))
+os.execvpe(argv[0], argv, {**os.environ, **env})
 """
 
 # Windows messages and HRESULTs `wsl --import` / `--status` print for hosts that cannot run WSL2.
@@ -390,6 +421,82 @@ def guest_command(
     command = [exe, "-d", distro_name(), "-u", "root", "--cd", "/root", "--exec", "/usr/bin/env"]
     command += [f"{key}={value}" for key, value in (env or {}).items()]
     return command + list(argv), windows_env
+
+
+def prepare_recipe_runner() -> None:
+    guest(
+        [
+            "sh", "-c",
+            'set -e; temp=$(mktemp "$1.XXXXXX"); trap \'rm -f -- "$temp"\' EXIT; '
+            'cat > "$temp"; mv -f -- "$temp" "$1"',
+            "run-recipe", _RECIPE_RUNNER,
+        ],
+        input = _RECIPE_SOURCE.encode("utf-8"),
+    )
+
+
+def recipe_command(
+    descriptor: Path,
+    argv: list[str],
+    cwd: str,
+    env: dict[str, str],
+    *,
+    secrets: dict[str, str],
+    withhold: tuple[str, ...] = (),
+    track_listener: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    descriptor.write_text(json.dumps((argv, cwd, env)), encoding = "utf-8")
+    return guest_command(
+        [
+            f"{GUEST_ROOT}/bin/run-engine", RECIPE_PYTHON, "-I", _RECIPE_RUNNER,
+            "launch" if track_listener else "install", to_guest_path(descriptor),
+        ],
+        secrets = secrets,
+        withhold = withhold,
+    )
+
+
+def _relay_owns_port(port: int) -> bool:
+    import psutil
+
+    try:
+        listeners = {
+            conn.pid for conn in psutil.net_connections(kind = "tcp4")
+            if conn.pid and conn.laddr and conn.laddr.port == port
+            and conn.laddr.ip in ("127.0.0.1", "0.0.0.0") and not conn.raddr
+            and conn.status in (psutil.CONN_LISTEN, psutil.CONN_NONE)
+        }
+        if len(listeners) != 1:
+            return False
+        image = PureWindowsPath(psutil.Process(listeners.pop()).exe())
+    except (OSError, psutil.Error):
+        return False
+    program_files = PureWindowsPath(
+        os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")
+    )
+    system = PureWindowsPath(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    return image.name.lower() == "wslrelay.exe" and (
+        image.parent in (program_files / "WSL", system)
+        or (
+            image.parent.parent == program_files / "WindowsApps"
+            and image.parent.name.lower().startswith("microsoftcorporationii.windowssubsystemforlinux_")
+        )
+    )
+
+
+def recipe_owns_listener(workdir: Path, port: int) -> bool:
+    # Windows owns the forwarding socket. In the distro, only the process group
+    # started by this launch may own the guest socket.
+    if not _relay_owns_port(port):
+        return False
+    try:
+        guest(
+            [RECIPE_PYTHON, "-I", _RECIPE_RUNNER, "listen", to_guest_path(workdir / "recipe-launch.json"), str(port)],
+            timeout = 5,
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
+    return True
 
 
 def guest(
