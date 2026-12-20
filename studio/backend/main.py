@@ -1129,7 +1129,7 @@ async def lifespan(app: FastAPI):
     _start_llama_cpp_probes_if_enabled(app)
 
     try:
-        from core.inference.remote_engine_registries import start as _start_engine_registries
+        from core.inference.remote_engine_registries import refresh as _start_engine_registries
 
         _start_engine_registries()
     except Exception as exc:

@@ -23,7 +23,7 @@ export interface GitHubEngineRegistry {
 }
 
 export interface EngineRegistries {
-  local_status: "unconfigured" | "ready" | "error";
+  local_status: "unconfigured" | "ready" | "cached" | "error";
   local_builtins?: BuiltinEngineReferences;
   official: GitHubEngineRegistry;
   community: GitHubEngineRegistry[];
@@ -40,6 +40,9 @@ export interface EngineStatus {
   installed: boolean;
   in_use: boolean;
   current: boolean;
+  update_available?: boolean;
+  installed_recipe_available?: boolean;
+  install_unsupported_reason?: string | null;
   restored?: boolean;
   can_rollback: boolean;
   unsupported_reason: string | null;
@@ -115,7 +118,7 @@ export function groupEnginesByRegistry(
 export function isEngineReady(engine: EngineStatus | undefined): boolean {
   return (
     !!engine?.installed &&
-    (engine.current || engine.restored === true) &&
+    (engine.current || engine.restored === true || engine.installed_recipe_available === true) &&
     !engine.unsupported_reason &&
     engine.job.state !== "running"
   );
@@ -191,11 +194,13 @@ export async function listEngines(): Promise<EngineStatus[]> {
   return engines;
 }
 
-export async function listEngineCatalog(): Promise<{
+export async function listEngineCatalog(forceRefresh = false): Promise<{
   engines: EngineStatus[];
   registries: EngineRegistries;
 }> {
-  const response = await authFetch("/api/engines?include_registries=true");
+  const response = await authFetch(
+    `/api/engines?include_registries=true${forceRefresh ? "&force_refresh=true" : ""}`,
+  );
   if (!response.ok) {
     throw new Error(
       await readFastApiError(response, "Could not read the engine registries"),
@@ -203,6 +208,7 @@ export async function listEngineCatalog(): Promise<{
   }
   const catalog = await response.json();
   rememberEngineNames(catalog.engines);
+  if (forceRefresh) window.dispatchEvent(new Event("studio-engines-changed"));
   return catalog;
 }
 

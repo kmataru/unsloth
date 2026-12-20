@@ -3,13 +3,15 @@
 
 """GitHub-backed inference registries and their installation-wide settings."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import hashlib
 import logging
 import re
 import threading
+import time
+from pathlib import Path
 
 import httpx
 import yaml
@@ -19,11 +21,13 @@ from utils.account_context import OWNER, run_as
 
 from . import engine_install, engine_registry
 from .engine_registry import RegistryContents
+from .engine_registry_recipes import RecipeEngine
 from .engine_specs import SERVER_ENGINES, STACK_ENGINES, EngineRegistrySource, ServerEngine
 
 OFFICIAL_REPOSITORY = "kmataru/unsloth-registry"
 _SETTING = "inference_engine_registries"
 _MAX_COMMUNITY_REGISTRIES = 16
+_CHECK_INTERVAL = 24 * 60 * 60
 _REPOSITORY_URL = re.compile(
     r"https://github\.com/([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]{1,100})/?",
     re.IGNORECASE | re.ASCII,
@@ -31,6 +35,8 @@ _REPOSITORY_URL = re.compile(
 _LOG = logging.getLogger(__name__)
 registry_lock = threading.RLock()
 _sources: dict[str, "GithubRegistry"] = {}
+_check: Future[None] | None = None
+_checked_at = float("-inf")
 
 
 class RegistryConflict(RuntimeError):
@@ -83,7 +89,7 @@ def _download(repository: str) -> str:
     limit = engine_registry._MAX_REGISTRY_BYTES
     try:
         with httpx.stream(
-            "GET", url, headers = {"Accept-Encoding": "identity"},
+            "GET", url, headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache"},
             timeout = 5, follow_redirects = False,
         ) as response:
             response.raise_for_status()
@@ -128,6 +134,40 @@ def _publish(engines: dict[str, ServerEngine]) -> None:
     SERVER_ENGINES.update(engines)
 
 
+def _replace_recipes(source_id: str, engines: dict[str, ServerEngine]) -> None:
+    """Apply validated metadata under registry_lock, preserving installed recipes."""
+    existing = {
+        key: engine for key, engine in SERVER_ENGINES.copy().items()
+        if engine.registry_source is not None and engine.registry_source.id == source_id
+    }
+    if (SERVER_ENGINES.keys() - existing.keys()) & engines.keys():
+        raise RegistryUnavailable("The registry has a conflicting managed engine ID.")
+
+    for key in existing.keys() & engines.keys():
+        prior = existing[key]
+        if not isinstance(prior, RecipeEngine) or prior.digest() == engines[key].digest():
+            continue
+        # A shared lease can coexist with a running model. Exclude operations
+        # that could replace or delete the directory while we save its recipe.
+        info = engine_install.installed(key)
+        if info and info.get("profile_digest") == prior.digest():
+            with engine_install.engine_lease(key, wait = 0):
+                info = engine_install.installed(key)
+                if info and info.get("profile_digest") == prior.digest():
+                    prior.remember_recipe(Path(info["path"]))
+
+    for key in existing.keys() - engines.keys():
+        # An upstream removal must not strand an install or interrupt its job.
+        try:
+            with engine_install.engine_lease(key, exclusive = True, wait = 0):
+                if engine_install.installed(key) is None:
+                    del SERVER_ENGINES[key]
+                    engine_install.ENGINE_NAMES.pop(key, None)
+        except (OSError, RuntimeError):
+            continue
+    _publish(engines)
+
+
 def _persist(sources: dict[str, GithubRegistry]) -> None:
     run_as(
         OWNER,
@@ -138,39 +178,89 @@ def _persist(sources: dict[str, GithubRegistry]) -> None:
 
 
 def _load(source: GithubRegistry) -> None:
-    status = "ready"
     try:
         text = _download(source.repository)
         contents = _parse(source, text)
     except RegistryUnavailable as exc:
         _LOG.info("Could not load registry %s: %s", source.repository, exc)
-        status, text, contents = "error", source.text, RegistryContents()
-        if text is not None:
-            try:
-                contents = _parse(source, text)
-                status = "cached"
-            except RegistryUnavailable:
-                pass
+        contents = None
     with registry_lock:
         if _sources.get(source.id) is not source:
             return
-        if SERVER_ENGINES.keys() & contents.engines.keys():
-            _LOG.warning("Registry %s has a conflicting managed engine ID", source.repository)
-            status, text, contents = "error", source.text, RegistryContents()
-        result = GithubRegistry(source.repository, status, text, contents.builtins)
-        _sources[source.id] = result
-        _publish(contents.engines)
-        if status == "ready" and text != source.text:
+        # When starting up, the last valid manifest may be needed to recover an
+        # installed recipe from before installations began recording snapshots.
+        cached = source.text is not None and source.status in ("ready", "cached")
+        builtins = source.builtins
+        if source.status == "loading" and source.text is not None:
+            try:
+                previous = _parse(source, source.text)
+                _replace_recipes(source.id, previous.engines)
+                cached, builtins = True, previous.builtins
+            except (OSError, RuntimeError, RegistryUnavailable) as exc:
+                _LOG.info("Could not load the cached registry %s: %s", source.repository, exc)
+        if contents is not None:
+            try:
+                _replace_recipes(source.id, contents.engines)
+            except (OSError, RuntimeError, RegistryUnavailable) as exc:
+                _LOG.info("Could not refresh registry %s: %s", source.repository, exc)
+                contents = None
+        if contents is None:
+            _sources[source.id] = GithubRegistry(
+                source.repository, "cached" if cached else "error", source.text, builtins,
+            )
+            return
+        _sources[source.id] = GithubRegistry(source.repository, "ready", text, contents.builtins)
+        if text != source.text:
             try:
                 _persist(_sources)
             except Exception:
                 _LOG.warning("Could not cache registry %s", source.repository, exc_info = True)
 
 
-def _load_all(sources: tuple[GithubRegistry, ...]) -> None:
-    with ThreadPoolExecutor(max_workers = 4) as executor:
-        for _ in executor.map(_load, sources):
-            pass
+def _load_local() -> None:
+    source = engine_registry.configured_local_source()
+    if source is None:
+        return
+    with registry_lock:
+        reserved = set(STACK_ENGINES) | {"auto", "default"} | {
+            key for key, engine in SERVER_ENGINES.copy().items()
+            if engine.registry_source is None or engine.registry_source.id != source.info.id
+        }
+    try:
+        contents = engine_registry.load_registry(source, reserved)
+        with registry_lock:
+            _replace_recipes(source.info.id, contents.engines)
+            engine_registry.local_registry_builtins = contents.builtins
+            engine_registry.local_registry_status = "ready"
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        _LOG.info("Could not refresh local engine registry: %s", exc)
+        with registry_lock:
+            last_status = engine_registry.local_registry_status
+            engine_registry.local_registry_status = (
+                "cached" if last_status in ("ready", "cached") else "error"
+            )
+
+
+def _load_all(sources: tuple[GithubRegistry, ...], job: Future[None]) -> None:
+    global _check, _checked_at
+    error = None
+    try:
+        with ThreadPoolExecutor(max_workers = 4) as executor:
+            remote_checks = executor.map(_load, sources)
+            _load_local()
+            for _ in remote_checks:
+                pass
+    except Exception as exc:
+        _LOG.exception("Engine registry check failed")
+        error = exc
+    finally:
+        with registry_lock:
+            _checked_at = time.monotonic()
+            _check = None
+            if error is not None:
+                job.set_exception(error)
+            else:
+                job.set_result(None)
 
 
 def start() -> None:
@@ -190,10 +280,22 @@ def start() -> None:
         for repository, text in repositories.items():
             source = GithubRegistry(repository, text = text if isinstance(text, str) else None)
             _sources[source.id] = source
-        threading.Thread(
-            target = _load_all, args = (tuple(_sources.values()),), name = "engine-registries",
-            daemon = True,
-        ).start()
+
+
+def refresh(*, force: bool = False) -> None:
+    """Schedule a cached check, or wait for a manual refresh of every source."""
+    global _check
+    start()
+    with registry_lock:
+        if _check is None and (force or time.monotonic() - _checked_at >= _CHECK_INTERVAL):
+            _check = Future()
+            threading.Thread(
+                target = _load_all, args = (tuple(_sources.values()), _check),
+                name = "engine-registries", daemon = True,
+            ).start()
+        job = _check
+    if force and job is not None:
+        job.result()
 
 
 def catalog() -> dict:

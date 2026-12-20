@@ -25,9 +25,11 @@ def _reap_crashed_engine() -> None:
 
 
 @router.get("")
-async def list_engines(include_registries: bool = False):
+async def list_engines(include_registries: bool = False, force_refresh: bool = False):
     def rows():
         _reap_crashed_engine()
+        if include_registries or force_refresh:
+            remote_engine_registries.refresh(force = force_refresh)
         with remote_engine_registries.registry_lock:
             registries = remote_engine_registries.catalog() if include_registries else None
             engines = [engine_install.status(name) for name in managed_engine_ids()]

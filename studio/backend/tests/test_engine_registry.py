@@ -138,6 +138,8 @@ def test_duplicate_registry_fields_fail(registry_file, entry):
 def github_registries(monkeypatch, tmp_path):
     official = remote.GithubRegistry(remote.OFFICIAL_REPOSITORY)
     monkeypatch.setattr(remote, "_sources", {official.id: official})
+    monkeypatch.setattr(remote, "_check", None)
+    monkeypatch.setattr(remote, "_checked_at", float("-inf"))
     monkeypatch.setattr(remote, "SERVER_ENGINES", remote.SERVER_ENGINES.copy())
     monkeypatch.setattr(engine_install, "SERVER_ENGINES", remote.SERVER_ENGINES)
     monkeypatch.setattr(engine_install, "ENGINE_NAMES", engine_install.ENGINE_NAMES.copy())
@@ -145,6 +147,40 @@ def github_registries(monkeypatch, tmp_path):
     stored = {}
     monkeypatch.setattr(remote, "upsert_app_settings", lambda values, **_: stored.update(values))
     return official, stored
+
+
+def test_force_refresh_checks_local_official_and_community_sources(
+    monkeypatch, registry_file, entry, github_registries,
+):
+    official, _ = github_registries
+    path = registry_file(entry)
+    monkeypatch.setenv(engine_registry.REGISTRY_ENV, str(path))
+    monkeypatch.setattr(engine_registry, "local_registry_status", "unconfigured")
+    monkeypatch.setattr(engine_registry, "local_registry_builtins", {})
+    documents = {official.repository: path.read_text(encoding = "utf-8")}
+    documents["test/community"] = documents[official.repository]
+    monkeypatch.setattr(remote, "_download", documents.__getitem__)
+    remote.change_community(url = "https://github.com/test/community")
+    remote.refresh(force = True)
+    registered = {
+        engine.registry_source.id: engine.id
+        for engine in remote.SERVER_ENGINES.values() if engine.name == entry["name"]
+    }
+    assert registered.keys() == {"local", "official", "test:community"}
+    assert {remote.SERVER_ENGINES[key].version for key in registered.values()} == {entry["version"]}
+
+    documents[official.repository] = yaml.safe_dump({
+        "schema_version": 2, "engines": [{**entry, "version": "3"}],
+    })
+    documents["test/community"] = "broken: yaml"
+    registry_file({**entry, "version": "2"})
+    remote.refresh()
+    assert remote.SERVER_ENGINES[registered["local"]].version == entry["version"]
+    remote.refresh(force = True)
+    assert remote.SERVER_ENGINES[registered["local"]].version == "2"
+    assert remote.SERVER_ENGINES[registered["official"]].version == "3"
+    assert remote.SERVER_ENGINES[registered["test:community"]].version == entry["version"]
+    assert remote.catalog()["community"][0]["status"] == "cached"
 
 
 def test_community_registry_lifecycle(monkeypatch, entry, registry_file, github_registries):
@@ -225,7 +261,8 @@ def test_community_registry_routes_require_owner(monkeypatch, github_registries)
     viewer = AccountContext("viewer", "viewer")
 
     assert client.get("/api/engines").json() == []
-    assert run_as(viewer, client.get, catalog_url).json()["registries"]["community"] == []
+    checked = run_as(viewer, client.get, f"{catalog_url}&force_refresh=true")
+    assert checked.status_code == 200 and checked.json()["registries"]["community"] == []
     assert run_as(viewer, client.post, community_url, json = body).status_code == 403
     assert client.post(community_url, json = body).status_code == 204
     assert client.get(catalog_url).json()["registries"]["community"][0]["id"] == "test:community"

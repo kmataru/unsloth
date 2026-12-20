@@ -125,6 +125,18 @@ test("registry references reuse installed engines and keep badges scoped to the 
   assert.equal(officialRows?.[0].job, VLLM.job);
 });
 
+test("an installed registry recipe remains ready while its update is available", () => {
+  const installed = row({
+    engine: "registered-engine",
+    current: false,
+    update_available: true,
+    installed_recipe_available: true,
+  });
+  assert.equal(isEngineReady(installed), true);
+  assert.equal(isEngineReady({ ...installed, installed_recipe_available: false }), false);
+  assert.equal(isEngineReady({ ...installed, unsupported_reason: "Unsupported host" }), false);
+});
+
 test("an engine is listed under the name the API gives it", () => {
   assert.equal(engineDisplayName("tabbyapi", [VLLM, TABBY]), "ExLlamaV3");
   assert.equal(engineDisplayName("vllm", [VLLM, TABBY]), "vLLM");

@@ -27,7 +27,7 @@ from pathlib import Path
 
 PRECISIONS = ("auto", "bf16", "fp16", "int4", "int8", "fp8")
 from .engine_registry import load_configured_registry
-from .engine_specs import INSTALLED_MARKER, SERVER_ENGINES, engine_names
+from .engine_specs import INSTALLED_MARKER, SERVER_ENGINES, ServerEngine, engine_names
 from .engine_strata import (
     FULL_INSTALL_REQUIRED as STRATA_FULL_INSTALL_REQUIRED,
     has_install_model_data,
@@ -775,9 +775,27 @@ def _current_install(engine: str, info: dict | None) -> bool:
     return bool(info and info.get("profile_digest") == profile_digest(engine) and not stale(info))
 
 
+def installed_server(engine: str, info: dict | None) -> ServerEngine | None:
+    from .engine_registry_recipes import RecipeEngine
+
+    server = SERVER_ENGINES.get(engine)
+    if not isinstance(server, RecipeEngine) or info is None:
+        return server
+    directory = info.get("directory")
+    if "path" not in info and isinstance(directory, str) and (
+        directory.startswith("env-") and Path(directory).name == directory
+    ):
+        path = engine_root() / engine / directory
+        if not path.is_symlink():
+            info = {**info, "path": str(path)}
+    return server.installed_recipe(info)
+
+
 def can_restore_recipe(engine: str, info: dict) -> bool:
     server = SERVER_ENGINES.get(engine)
-    return server is None or not server.requires_recipe_match or _current_install(engine, info)
+    return server is None or not server.requires_recipe_match or (
+        installed_server(engine, info) is not None and not stale(info)
+    )
 
 
 # Runs in the engine's interpreter, so it checks both layers as the engine imports them.
@@ -893,10 +911,11 @@ def support_reason(
     gpu_id: int | None = None,
     *,
     wait: bool = True,
+    server: ServerEngine | None = None,
 ) -> str | None:
     from . import wsl_host
 
-    server = SERVER_ENGINES.get(engine)
+    server = server or SERVER_ENGINES.get(engine)
     if server is not None:
         gpu = gpu_platform()
         reason = server.support_reason(gpu)
@@ -1321,18 +1340,30 @@ def status(engine: str) -> dict:
     wanted = profile(engine)
     server = SERVER_ENGINES.get(engine)
     source = server.registry_source if server is not None else None
-    reason = support_reason(engine, wait = False)
+    install_reason = support_reason(engine, wait = False)
+    runtime = installed_server(engine, info) if info and source is not None else server
+    reason = (
+        support_reason(engine, wait = False, server = runtime)
+        if runtime is not None and runtime is not server
+        else install_reason
+    )
     return {
         "engine": engine,
         "name": ENGINE_NAMES[engine],
         "badge": server.badge if server is not None else None,
         "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
-        "formats": list(server.formats) if server is not None else ["safetensors"],
+        "formats": list((runtime or server).formats) if server is not None else ["safetensors"],
         "version": wanted["version"],
         "installed_version": info.get("version") if info else None,
         "installed": info is not None,
         "in_use": in_use,
         "current": current,
+        "installed_recipe_available": bool(
+            info and source is not None and runtime is not None and not stale(info)
+            and built_for_this_gpu(engine, info)
+        ),
+        "update_available": bool(info and not current and not install_reason),
+        "install_unsupported_reason": install_reason,
         "restored": bool(
             info and info.get("restored") and not stale(info) and built_for_this_gpu(engine, info)
             and can_restore_recipe(engine, info)
@@ -1799,6 +1830,7 @@ def _install(
     lease = None,
     *,
     repair: bool = True,
+    server: ServerEngine | None = None,
 ) -> None:
     destination = None
     try:
@@ -1807,13 +1839,14 @@ def _install(
                 _update(engine, state = "success", phase = "ready", message = "Engine installed")
                 return
             _update(engine, state = "running", phase = "creating", message = "Preparing installation")
-            reason = support_reason(engine)
+            server = server or SERVER_ENGINES.get(engine)
+            reason = support_reason(engine, server = server) if server is not None else support_reason(engine)
             if reason:
                 raise RuntimeError(reason)
             from . import wsl_host
 
-            if engine in SERVER_ENGINES:
-                _install_server(engine, cancel)
+            if server is not None:
+                _install_server(engine, cancel, server)
                 return
             if wsl_host.active():
                 _install_wsl(engine, cancel)
@@ -1935,8 +1968,7 @@ def _install(
             lease.__exit__(None, None, None)
 
 
-def _install_server(engine: str, cancel: threading.Event) -> None:
-    server = SERVER_ENGINES[engine]
+def _install_server(engine: str, cancel: threading.Event, server: ServerEngine) -> None:
     root = engine_root() / engine
     if root.is_symlink():
         raise RuntimeError("Engine directory must not be a symbolic link.")
@@ -2180,7 +2212,7 @@ def _install_wsl_rocm(engine: str, guest_run, progress, cancel: threading.Event)
 
 
 def start_install(engine: str, *, repair: bool = True) -> dict:
-    profile(engine)
+    server = profile(engine).get("server")
     with _lock:
         if _jobs.get(engine, {}).get("state") == "running" or (
             not repair and _current_install(engine, installed(engine))
@@ -2203,7 +2235,7 @@ def start_install(engine: str, *, repair: bool = True) -> dict:
             threading.Thread(
                 target = _install,
                 args = (engine, cancel, lease),
-                kwargs = {"repair": repair},
+                kwargs = {"repair": repair, "server": server},
                 daemon = True,
             ).start()
         except Exception:

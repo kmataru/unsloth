@@ -32,6 +32,7 @@ from .engine_install import (
     driver_library_path,
     engine_lease,
     installed,
+    installed_server,
     profile,
     profile_digest,
     rocm_loads_quantization,
@@ -210,17 +211,22 @@ def _card_numbers(name: str, platform: str, gpu_ids: list[int]) -> list[int]:
 
 
 def _validate_load_gpus(engine, request, server) -> tuple[list[int], list[int]]:
+    def support(gpu_id = None):
+        if server is not None and server is not SERVER_ENGINES.get(engine):
+            return support_reason(engine, gpu_id, server = server)
+        return support_reason(engine) if gpu_id is None else support_reason(engine, gpu_id)
+
     gpu_ids = list(request.gpu_ids or [])
     if len(set(gpu_ids)) != len(gpu_ids) or any(gpu_id < 0 for gpu_id in gpu_ids):
         raise ValueError("Select distinct, non-negative GPU indices.")
     if server is not None and not server.uses_selected_gpus:
         if gpu_ids:
             raise ValueError(f"{server.name} selects its own devices. Use automatic GPU selection.")
-        if reason := support_reason(engine):
+        if reason := support():
             raise ValueError(reason)
         return [], []
     if engine == "strata":
-        reason = support_reason(engine)
+        reason = support()
         if reason:
             raise ValueError(reason)
     if gpu_ids:
@@ -274,7 +280,7 @@ def _validate_load_gpus(engine, request, server) -> tuple[list[int], list[int]]:
     mig_rows = _mig_rows(gpu_ids)
     physical_gpu_ids = [int(row["physical_index"]) for row in mig_rows] if mig_rows else gpu_ids
     for gpu_id, checked in zip(gpu_ids, physical_gpu_ids):
-        reason = support_reason(engine, checked)
+        reason = support(checked)
         if reason:
             raise ValueError(f"GPU {gpu_id}: {reason}")
     if server is not None and server.sets_device_mask:
@@ -287,8 +293,10 @@ def validate_load(engine: str, request) -> list[int]:
     """Return GPU IDs inside Studio's selection, or no IDs for a self-configuring engine."""
     host = profile(engine)
     server = SERVER_ENGINES.get(engine)
-    gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server)
     info = installed(engine)
+    recipe = installed_server(engine, info) if info and server is not None and server.requires_recipe_match else None
+    server = recipe or server
+    gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server)
     if not info:
         raise ValueError(
             f"Install {ENGINE_NAMES[engine]} in Settings > System > Inference engines first."
@@ -298,7 +306,9 @@ def validate_load(engine: str, request) -> list[int]:
             f"Unsloth's packages changed since {ENGINE_NAMES[engine]} was installed. Repair it in Settings > System > Inference engines."
         )
     if info.get("profile_digest") != profile_digest(engine) and not (
-        info.get("restored") and built_for_this_gpu(engine, info) and can_restore_recipe(engine, info)
+        (recipe is not None or info.get("restored"))
+        and built_for_this_gpu(engine, info)
+        and can_restore_recipe(engine, info)
     ):
         raise ValueError(
             f"Update {ENGINE_NAMES[engine]} in Settings > System > Inference engines first."
@@ -483,6 +493,8 @@ def validate_model(
 ) -> dict:
     """Check plain metadata before releasing the previous resident model."""
     server = SERVER_ENGINES.get(engine)
+    if server is not None and server.requires_recipe_match:
+        server = installed_server(engine, installed(engine)) or server
     if server is not None:
         options = _validate_server_model(server, config, hf_token)
         if engine == "strata":
@@ -1091,7 +1103,7 @@ class ManagedEngine:
                 info = installed(self.engine)
                 if info is None:
                     raise RuntimeError("The selected engine is no longer installed.")
-                self.server = SERVER_ENGINES.get(self.engine)
+                self.server = installed_server(self.engine, info)
                 if not can_restore_recipe(self.engine, info):
                     raise RuntimeError("The engine recipe changed. Update the engine in Settings.")
                 port = _free_port(_PORT_LIMIT if self.engine == "sglang" else None)

@@ -118,7 +118,10 @@ export function EngineInstall({
           withTimeFormat({ timeStyle: "medium" }, locale),
         ).format(finishedAt * 1000)
       : null;
-  const canInstall = !engine.in_use && isOwner && !engine.unsupported_reason;
+  const installReason = engine.install_unsupported_reason === undefined
+    ? engine.unsupported_reason
+    : engine.install_unsupported_reason;
+  const canInstall = !engine.in_use && isOwner && !installReason;
   // The dialog's user already asked to load, so skip the extra "Install engine" click there.
   const showConfirm =
     confirm ||
@@ -154,8 +157,8 @@ export function EngineInstall({
           {t("managedEngines.ownerRequired")}
         </p>
       )}
-      {!management && engine.unsupported_reason && (
-        <p className="text-muted-foreground">{engine.unsupported_reason}</p>
+      {!management && installReason && (
+        <p className="text-muted-foreground">{installReason}</p>
       )}
       {running ? (
         <output
@@ -406,7 +409,8 @@ export function InferenceEnginesSection({
         })
       : undefined;
     const blocked =
-      (engine.requires_full_install ? <StrataFullInstallNotice /> : engine.unsupported_reason) ||
+      (engine.requires_full_install ? <StrataFullInstallNotice /> :
+        engine.install_unsupported_reason || engine.unsupported_reason) ||
       (isOwner || engine.installed
         ? undefined
         : t("managedEngines.ownerRequired"));
@@ -426,6 +430,13 @@ export function InferenceEnginesSection({
       label={nameOf(engine)}
       badge={<EngineStageBadge engine={engine.engine} label={engine.badge} />}
       description={engineNote(engine)}
+      below={engine.update_available ? (
+        <span className="text-xs font-medium text-primary">
+          {engine.installed_version === engine.version
+            ? t("managedEngines.engineUpdateAvailable")
+            : t("settings.about.engines.available", { version: engine.version })}
+        </span>
+      ) : null}
     >
       <EngineInstall engine={engine} management={true} />
     </SettingsRow>
@@ -488,8 +499,9 @@ export function InferenceEnginesSection({
               ))}
             </TabsList>
             <TabsContent value="local">
+              {registries?.local_status === "cached" && catalogMessage(t("managedEngines.localRegistryCached"))}
               {localRows.map(renderRow)}
-              {localRows.length === 0 && catalogMessage(t(
+              {localRows.length === 0 && registries?.local_status !== "cached" && catalogMessage(t(
                 !registries
                   ? "managedEngines.registryLoading"
                   : registries.local_status === "unconfigured"

@@ -263,12 +263,12 @@ def parse_registry(
 
 def load_configured_registry() -> None:
     global local_registry_status, local_registry_builtins
-    path = os.environ.get(REGISTRY_ENV, "").strip()
-    if not path:
+    source = configured_local_source()
+    if source is None:
         return
     try:
         contents = load_registry(
-            LocalRegistrySource(Path(path)),
+            source,
             set(SERVER_ENGINES) | set(STACK_ENGINES) | {"auto", "default"},
         )
     except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
@@ -277,9 +277,14 @@ def load_configured_registry() -> None:
             if isinstance(exc, ValidationError)
             else str(exc)
         )
-        _LOG.warning("Could not load %s at %s. Check the registry file: %s", REGISTRY_ENV, path, detail)
+        _LOG.warning("Could not load %s at %s. Check the registry file: %s", REGISTRY_ENV, source.path, detail)
         local_registry_status = "error"
         return
     SERVER_ENGINES.update(contents.engines)
     local_registry_builtins = contents.builtins
     local_registry_status = "ready"
+
+
+def configured_local_source() -> LocalRegistrySource | None:
+    path = os.environ.get(REGISTRY_ENV, "").strip()
+    return LocalRegistrySource(Path(path)) if path else None

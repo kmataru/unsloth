@@ -12,10 +12,11 @@ import sys
 from pathlib import Path
 from string import Template
 
-from .engine_registry import ArchiveStep, EngineEntry, RecipeCommand, RecipeVariant
+from .engine_registry import _MAX_REGISTRY_BYTES, ArchiveStep, EngineEntry, RecipeCommand, RecipeVariant
 from .engine_specs import Command, Launch, ServerEngine
 
 _VARIANT_MARKER = ".unsloth-recipe-variant"
+_RECIPE_MARKER = ".unsloth-recipe.json"
 _ARCHITECTURES = {"amd64": "x86_64", "arm64": "aarch64"}
 
 
@@ -77,6 +78,33 @@ class RecipeEngine(ServerEngine):
 
     def digest(self) -> str:
         return self._digest
+
+    def remember_recipe(self, directory: Path) -> None:
+        from .engine_install import _atomic_json
+
+        marker = directory / _RECIPE_MARKER
+        if not marker.is_file():
+            _atomic_json(marker, self._entry.model_dump(mode = "json", exclude_unset = True))
+
+    def installed_recipe(self, info: dict) -> RecipeEngine | None:
+        digest = info.get("profile_digest")
+        if digest == self.digest():
+            return self
+        try:
+            with (Path(info["path"]) / _RECIPE_MARKER).open("rb") as recipe:
+                # The JSON snapshot can be larger than its YAML source after escaping.
+                data = recipe.read(8 * _MAX_REGISTRY_BYTES + 1)
+            if len(data) > 8 * _MAX_REGISTRY_BYTES:
+                return None
+            entry = EngineEntry.model_validate_json(data)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        installed = RecipeEngine(entry)
+        if entry.id != self._entry.id or installed.digest() != digest:
+            return None
+        installed.id = self.id
+        installed.registry_source = self.registry_source
+        return installed
 
     def _host_variants(self, gpu_platform: str):
         system = platform.system()
@@ -168,6 +196,7 @@ class RecipeEngine(ServerEngine):
                 run(command.argv, cwd = command.cwd, env = command.env)
         # A variant can launch a different binary, so keep its ID with this staged install.
         (env_path / _VARIANT_MARKER).write_text(variant.id, encoding = "utf-8")
+        self.remember_recipe(env_path)
 
     def command(self, launch: Launch) -> Command:
         variant = self._installed_variant(launch.env_path)
