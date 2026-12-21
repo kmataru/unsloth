@@ -125,6 +125,26 @@ test("registry references reuse installed engines and keep badges scoped to the 
   assert.equal(officialRows?.[0].job, VLLM.job);
 });
 
+test("Official lists an installed engine whose active recipe comes from Local", () => {
+  const local = { id: "local", name: "Local registry" };
+  const official = { id: "official", name: "Official registry" };
+  const installed = { ...VLLM, registry_source: local };
+  const { registries } = groupEnginesByRegistry([installed], {
+    local_status: "ready",
+    official: {
+      ...official,
+      url: "https://github.com/org/repository",
+      status: "ready",
+      engine_ids: ["vllm"],
+    },
+    community: [],
+  });
+  assert.deepEqual(registries, [
+    { source: local, engines: [installed] },
+    { source: official, engines: [{ ...installed, registry_source: official }] },
+  ]);
+});
+
 test("an installed registry recipe remains ready while its update is available", () => {
   const installed = row({
     engine: "registered-engine",

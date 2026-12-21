@@ -53,6 +53,7 @@ class GithubRegistry:
     status: str = "loading"
     text: str | None = None
     builtins: dict[str, str | None] = field(default_factory = dict)
+    engine_ids: tuple[str, ...] = ()
 
     @property
     def official(self) -> bool:
@@ -70,6 +71,7 @@ class GithubRegistry:
         return {
             "id": self.id, "name": self.repository, "url": self.url, "status": self.status,
             "builtins": self.builtins,
+            "engine_ids": list(self.engine_ids),
         }
 
 
@@ -208,11 +210,13 @@ def _load(source: GithubRegistry) -> None:
         # installed recipe from before installations began recording snapshots.
         cached = source.text is not None and source.status in ("ready", "cached")
         builtins = source.builtins
+        engine_ids = source.engine_ids
         if source.status == "loading" and source.text is not None:
             try:
                 previous = _parse(source, source.text)
                 _replace_recipes(source.id, previous.engines)
                 cached, builtins = True, previous.builtins
+                engine_ids = tuple(previous.engines)
             except (OSError, RuntimeError, RegistryUnavailable) as exc:
                 _LOG.info("Could not load the cached registry %s: %s", source.repository, exc)
         if contents is not None:
@@ -223,10 +227,12 @@ def _load(source: GithubRegistry) -> None:
                 contents = None
         if contents is None:
             _sources[source.id] = GithubRegistry(
-                source.repository, "cached" if cached else "error", source.text, builtins,
+                source.repository, "cached" if cached else "error", source.text, builtins, engine_ids,
             )
             return
-        _sources[source.id] = GithubRegistry(source.repository, "ready", text, contents.builtins)
+        _sources[source.id] = GithubRegistry(
+            source.repository, "ready", text, contents.builtins, tuple(contents.engines),
+        )
         if text != source.text:
             try:
                 _persist(_sources)
@@ -369,7 +375,9 @@ def change_community(*, source_id: str | None = None, url: str | None = None) ->
         if source_id is not None:
             del proposed[source_id]
         if source is not None:
-            proposed[source.id] = GithubRegistry(source.repository, "ready", text, contents.builtins)
+            proposed[source.id] = GithubRegistry(
+                source.repository, "ready", text, contents.builtins, tuple(contents.engines),
+            )
         _persist(proposed)
         for engine_id in old_ids:
             del SERVER_ENGINES[engine_id]

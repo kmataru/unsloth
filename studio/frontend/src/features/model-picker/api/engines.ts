@@ -23,6 +23,8 @@ export interface GitHubEngineRegistry {
   url: string;
   status: "loading" | "ready" | "cached" | "error";
   builtins?: BuiltinEngineReferences;
+  /** Recipe IDs in the manifest, including IDs whose active recipe comes from Local. */
+  engine_ids?: string[];
 }
 
 export interface EngineRegistries {
@@ -101,21 +103,29 @@ export function groupEnginesByRegistry(
   }
   if (catalog) {
     const builtInById = new Map(builtIn.map((engine) => [engine.engine, engine]));
+    const enginesById = new Map(engines.map((engine) => [engine.engine, engine]));
     const sources = [
-      { id: "local", name: "Local registry", builtins: catalog.local_builtins },
+      { id: "local", name: "Local registry", builtins: catalog.local_builtins, engine_ids: [] },
       catalog.official,
       ...catalog.community,
     ];
-    for (const { id, name, builtins } of sources) {
-      if (!builtins) continue;
+    for (const { id, name, builtins, engine_ids } of sources) {
       const source = { id, name };
-      const references = [];
-      for (const [engineId, badge] of Object.entries(builtins)) {
+      const recipeRows = registries.get(id)?.engines ?? [];
+      const references: EngineStatus[] = [];
+      for (const [engineId, badge] of Object.entries(builtins ?? {})) {
         const row = builtInById.get(engineId);
         if (row) references.push({ ...row, badge: badge ?? row.badge, registry_source: source });
       }
+      const listed = new Set([...recipeRows, ...references].map((row) => row.engine));
+      for (const engineId of engine_ids ?? []) {
+        const row = enginesById.get(engineId);
+        if (row && !listed.has(engineId)) {
+          references.push({ ...row, registry_source: source });
+          listed.add(engineId);
+        }
+      }
       if (references.length) {
-        const recipeRows = registries.get(id)?.engines ?? [];
         registries.set(id, { source, engines: [...references, ...recipeRows] });
       }
     }

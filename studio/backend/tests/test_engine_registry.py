@@ -221,10 +221,20 @@ def test_official_recipe_uses_existing_install_id_without_overriding_local(
     monkeypatch.setattr(engine_registry, "local_registry_status", "unconfigured")
     monkeypatch.setattr(engine_registry, "local_registry_builtins", {})
     remote._load_local()
-    remote._replace_recipes(official.id, contents.engines)
+    monkeypatch.setattr(remote, "_download", lambda _: text)
+    remote._load(official)
     row = engine_install.status("vllm")
     assert row["registry_source"]["id"] == "local"
     assert row["installed"] and row["name"] == "Local vLLM"
+    assert remote.catalog()["official"]["engine_ids"] == ["vllm"]
+
+    def offline(_):
+        raise remote.RegistryUnavailable("Connection failed.")
+
+    monkeypatch.setattr(remote, "_download", offline)
+    remote._load(remote._sources[official.id])
+    assert remote.catalog()["official"]["status"] == "cached"
+    assert remote.catalog()["official"]["engine_ids"] == ["vllm"]
 
 
 @pytest.mark.parametrize("engine_id", sorted(REGISTRY_ENGINE_IDS))
@@ -267,15 +277,16 @@ def test_community_registry_lifecycle(monkeypatch, entry, registry_file, github_
     catalog = remote.catalog()
     assert catalog["official"]["status"] == "ready"
     assert catalog["official"]["builtins"] == {"vllm": "BETA"}
-    assert catalog["community"] == [{
-        "id": "test:community", "name": "test/community",
-        "url": "https://github.com/test/community", "status": "ready", "builtins": {"vllm": "BETA"},
-    }]
     assert set(next(iter(stored.values()))) == {"test/community", remote.OFFICIAL_REPOSITORY}
     matching = [engine for engine in remote.SERVER_ENGINES.values() if engine.name == entry["name"]]
     assert len({engine.id for engine in matching}) == 3
     assert {engine.registry_source.id for engine in matching} == {"local", "official", "test:community"}
     community = next(engine for engine in matching if engine.registry_source.id == "test:community")
+    assert catalog["community"] == [{
+        "id": "test:community", "name": "test/community",
+        "url": "https://github.com/test/community", "status": "ready", "builtins": {"vllm": "BETA"},
+        "engine_ids": [community.id],
+    }]
     assert engine_install.profile(community.id)["server"] is community
     assert engine_install.ENGINE_NAMES[community.id] == entry["name"]
     with engine_install.engine_lease(community.id, exclusive = True, wait = 0):
