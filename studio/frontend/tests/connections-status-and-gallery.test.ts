@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { type ViteDevServer, createServer } from "vite";
+import type { EngineStatus } from "../src/features/model-picker/api/engines.ts";
 
 import {
   checkFailureDetail,
@@ -171,8 +172,8 @@ test("suggestions are the newest listed seeds, capped, or a whole short self-hos
 });
 
 let vite: ViteDevServer;
-type Group = { id: string; items: { providerType: string; name: string }[] };
-let buildConnectionGallery: (registry: unknown[], query?: string) => Group[];
+type Group = { id: string; items: { providerType: string; name: string; engine?: EngineStatus }[] };
+let buildConnectionGallery: (registry: unknown[], query?: string, engines?: EngineStatus[]) => Group[];
 let formatContextWindow: (tokens: number) => string;
 
 before(async () => {
@@ -252,6 +253,33 @@ test("Remote Unsloth leads the picker just before Custom, in one group only", ()
   );
 });
 
+test("registry engine choices retain their state and can be found by source", () => {
+  const builtIn: EngineStatus = {
+    engine: "vllm",
+    name: "vLLM",
+    version: "1.0",
+    installed: true,
+    installed_version: "1.0",
+    in_use: false,
+    current: true,
+    can_rollback: false,
+    unsupported_reason: null,
+    job: { state: "idle", phase: null, message: "" },
+  };
+  const recipe = {
+    ...builtIn,
+    engine: "vllm-server",
+    registry_source: { id: "official", name: "Official registry" },
+  };
+  const groups = buildConnectionGallery(REGISTRY, "", [builtIn, recipe]);
+  assert.ok(groups.find((group) => group.id === "local")?.items.some((item) => item.providerType === "vllm"));
+  const registry = groups.find((group) => group.id === "registry");
+  assert.deepEqual(registry?.items, [
+    { providerType: "registry-engine:vllm-server", name: "vLLM", engine: recipe },
+  ]);
+  assert.deepEqual(buildConnectionGallery(REGISTRY, "official", [builtIn, recipe]), [registry]);
+});
+
 test("the gallery puts Copilot next to the ChatGPT subscription when available", () => {
   const groups = buildConnectionGallery([...REGISTRY, entry("github_copilot", "GitHub Copilot")]);
   assert.deepEqual(
@@ -293,6 +321,14 @@ test("context windows read as K and M", () => {
 
 const dialog = readSrc("features/chat/chat-providers-dialog.tsx");
 const sync = readSrc("features/chat/sync-external-providers.ts");
+
+test("Connections opens registry choices in the standard custom connection form", () => {
+  const tab = readSrc("features/settings/tabs/connections-tab.tsx");
+  assert.match(tab, /<ChatProvidersSettings[\s\S]*\bshowRegistryEngines\b/);
+  assert.match(dialog, /const choice = presetType \? findRegistryChoice\(presetType\) : undefined/);
+  assert.match(dialog, /const type = choice \? LEGACY_CUSTOM_PROVIDER_TYPE : \(presetType \?\? providerType\)/);
+  assert.match(dialog, /<EngineInstall key=\{registryEngine\.engine\} engine=\{registryEngine\} management \/>/);
+});
 
 test("a switched-off connection stays listed in settings and out of every picker", () => {
   assert.match(

@@ -2,6 +2,9 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { Input } from "@/components/ui/input";
+import { authFetch } from "@/features/auth";
+import type { EngineStatus } from "@/features/model-picker/api/engines";
+import { engineDisplayName } from "@/lib/managed-engine";
 import { Tick02Icon } from "@/lib/tick-icon";
 import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
 import {
@@ -12,7 +15,7 @@ import {
 import { cn } from "@/lib/utils";
 import { PlusSignIcon, Search01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { SettingsSection } from "@/features/settings/components/settings-section";
 import { ApiProviderLogo } from "./api-provider-logo";
 import type { ProviderRegistryEntry } from "./api/providers-api";
@@ -51,10 +54,11 @@ const EVEN_MORE_PROVIDER_TYPES = new Set([
 export interface ConnectionGalleryItem {
   providerType: string;
   name: string;
+  engine?: EngineStatus;
 }
 
 export interface ConnectionGalleryGroup {
-  id: "popular" | "local" | "more" | "even-more";
+  id: "popular" | "local" | "registry" | "more" | "even-more";
   label: string;
   items: ConnectionGalleryItem[];
 }
@@ -62,6 +66,7 @@ export interface ConnectionGalleryGroup {
 export function buildConnectionGallery(
   registry: readonly ProviderRegistryEntry[],
   query = "",
+  engines: readonly EngineStatus[] = [],
 ): ConnectionGalleryGroup[] {
   const byType = new Map(registry.map((entry) => [entry.provider_type, entry]));
   const fromRegistry = (
@@ -95,6 +100,13 @@ export function buildConnectionGallery(
       !isCloudPresetProviderType(item.providerType) &&
       !LEADING_PRESET_PROVIDER_TYPES.has(item.providerType),
   );
+  const registryEngines = engines
+    .filter((engine) => engine.registry_source)
+    .map((engine) => ({
+      providerType: `registry-engine:${engine.engine}`,
+      name: engineDisplayName(engine.engine, [engine]),
+      engine,
+    }));
   const chat = registry.filter(
     (entry) =>
       !popularTypes.has(entry.provider_type) &&
@@ -112,7 +124,7 @@ export function buildConnectionGallery(
   const terms = compactSearchTerms(query);
   const matches = (item: ConnectionGalleryItem) =>
     compactHaystackHasTerms(
-      compactSearchHaystack(item.name, item.providerType),
+      compactSearchHaystack(item.name, item.providerType, item.engine?.registry_source?.name),
       terms,
     );
   const folded = (item: ConnectionGalleryItem) =>
@@ -120,6 +132,7 @@ export function buildConnectionGallery(
   const groups: ConnectionGalleryGroup[] = [
     { id: "popular", label: "Popular", items: popular.filter(matches) },
     { id: "local", label: "Local", items: local.filter(matches) },
+    { id: "registry", label: "Registry engines", items: registryEngines.filter(matches) },
     {
       id: "more",
       label: "More providers",
@@ -134,13 +147,65 @@ export function buildConnectionGallery(
   return groups.filter((group) => group.items.length > 0);
 }
 
+export function ConnectionGalleryLogo({
+  item,
+  className,
+}: {
+  item: ConnectionGalleryItem;
+  className: string;
+}) {
+  const logo = item.engine?.logo_url;
+  const localLogo = logo?.startsWith("/api/engines/logo/") ? logo : undefined;
+  const [loaded, setLoaded] = useState<{ path: string; url: string }>();
+  const [failedSrc, setFailedSrc] = useState<string>();
+  useEffect(() => {
+    if (!localLogo) return;
+    const request = new AbortController();
+    let url: string | undefined;
+    void authFetch(localLogo, { signal: request.signal })
+      .then((response) => response.ok ? response.blob() : null)
+      .then((blob) => {
+        if (!blob || request.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        setLoaded({ path: localLogo, url });
+      })
+      .catch(() => {});
+    return () => {
+      request.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [localLogo]);
+
+  const src = localLogo
+    ? (loaded?.path === localLogo ? loaded.url : undefined)
+    : logo;
+  return src && src !== failedSrc ? (
+    <img
+      src={src}
+      alt=""
+      title={item.name}
+      className={cn(className, "object-contain")}
+      onError={() => setFailedSrc(src)}
+    />
+  ) : (
+    <ApiProviderLogo
+      providerType={item.providerType}
+      className={className}
+      title={item.name}
+      name={item.providerType === LEGACY_CUSTOM_PROVIDER_TYPE ? undefined : item.name}
+    />
+  );
+}
+
 export function ConnectionGallery({
   registry,
+  engines,
   connectedTypes,
   loading,
   onPick,
 }: {
   registry: readonly ProviderRegistryEntry[];
+  engines: readonly EngineStatus[];
   connectedTypes: ReadonlySet<string>;
   loading: boolean;
   onPick: (providerType: string) => void;
@@ -148,8 +213,8 @@ export function ConnectionGallery({
   const [query, setQuery] = useState("");
   const [showEvenMore, setShowEvenMore] = useState(false);
   const groups = useMemo(
-    () => buildConnectionGallery(registry, query),
-    [registry, query],
+    () => buildConnectionGallery(registry, query, engines),
+    [registry, query, engines],
   );
   return (
     <SettingsSection
@@ -213,6 +278,7 @@ export function ConnectionGallery({
                       const connected = connectedTypes.has(
                         connectionPickerValue(item.providerType),
                       );
+                      const badge = item.engine?.installed ? "Installed" : connected ? "Added" : null;
                       return (
                         <button
                           key={item.providerType}
@@ -222,17 +288,7 @@ export function ConnectionGallery({
                           className="group/tile flex min-w-0 items-center gap-3 rounded-full px-3 py-2.5 text-left transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         >
                           <span className="flex size-5 shrink-0 items-center justify-center">
-                            <ApiProviderLogo
-                              providerType={item.providerType}
-                              className="size-5"
-                              title={item.name}
-                              name={
-                                item.providerType ===
-                                LEGACY_CUSTOM_PROVIDER_TYPE
-                                  ? undefined
-                                  : item.name
-                              }
-                            />
+                            <ConnectionGalleryLogo item={item} className="size-5" />
                           </span>
                           <span className="flex min-w-0 flex-1 flex-col">
                             <span className="truncate text-sm font-medium text-foreground">
@@ -242,15 +298,15 @@ export function ConnectionGallery({
                           <span
                             className={cn(
                               "flex h-5 min-w-5 shrink-0 items-center justify-center gap-1 text-ui-11 text-muted-foreground",
-                              !connected &&
+                              !badge &&
                                 "opacity-0 transition-opacity group-hover/tile:opacity-100 group-focus-visible/tile:opacity-100",
                             )}
                           >
                             <HugeiconsIcon
-                              icon={connected ? Tick02Icon : PlusSignIcon}
+                              icon={badge ? Tick02Icon : PlusSignIcon}
                               className="size-3.5"
                             />
-                            {connected ? "Added" : null}
+                            {badge}
                           </span>
                         </button>
                       );
