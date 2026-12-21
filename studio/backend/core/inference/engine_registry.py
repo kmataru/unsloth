@@ -66,6 +66,10 @@ _Slug = Annotated[str, StringConstraints(pattern = r"^[a-z][a-z0-9-]{0,62}$")]
 _Badge = Annotated[str, StringConstraints(
     strip_whitespace = True, min_length = 1, max_length = 24, pattern = r"^[^\x00-\x1f\x7f]+$",
 )]
+_Logo = Annotated[str, StringConstraints(
+    strip_whitespace = True, min_length = 1, max_length = 128,
+    pattern = r"^[A-Za-z0-9._-]+\.(?:svg|png|webp|jpe?g|gif)$",
+)]
 _Text = Annotated[str, StringConstraints(min_length = 1, pattern = r"^[^\x00]+$")]
 _EnvValue = Annotated[str, StringConstraints(pattern = r"^[^\x00]*$")]
 _EnvName = Annotated[str, StringConstraints(pattern = r"^[A-Za-z_][A-Za-z0-9_]*$")]
@@ -198,6 +202,7 @@ class EngineEntry(_Schema):
     id: _Slug
     name: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
     badge: _Badge | None = None
+    logo: _Logo | None = None
     version: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
     formats: Annotated[list[_Slug], Field(min_length = 1)]
     reject_quantizations: list[_Slug] = Field(default_factory = list)

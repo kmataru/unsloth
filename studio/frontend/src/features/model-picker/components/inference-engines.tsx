@@ -429,6 +429,11 @@ export function InferenceEnginesSection({
     <SettingsRow
       key={engine.engine}
       label={nameOf(engine)}
+      icon={
+        engine.logo_url ? (
+          <img src={engine.logo_url} alt="" className="h-6 w-6 object-contain" />
+        ) : undefined
+      }
       badge={<EngineStageBadge engine={engine.engine} label={engine.badge} />}
       description={engineNote(engine)}
       below={engine.update_available ? (

@@ -36,6 +36,9 @@ export interface EngineStatus {
   engine: ManagedEngineId;
   name?: string;
   badge?: string | null;
+  logo?: string | null;
+  /** Renderable URL for the registry's logo (local file or GitHub raw); absent on older backends. */
+  logo_url?: string | null;
   /** Declarative behavior flags from the registry recipe; absent on older backends/built-ins. */
   capabilities?: EngineCapabilities | null;
   registry_source?: { id: string; name: string } | null;

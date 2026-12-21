@@ -4,12 +4,24 @@
 """Owner-controlled installation of optional local serving engines."""
 
 import asyncio
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from auth import policy
 from auth.authentication import get_current_subject
-from core.inference import engine_install, remote_engine_registries
+from core.inference import engine_install, remote_engine_registries, engine_registry
 from core.inference.engine_specs import EngineName, managed_engine_ids
+
+_LOGO_MEDIA = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".gif": "image/gif",
+}
 
 Engine = EngineName
 router = APIRouter(dependencies = [Depends(get_current_subject)])
@@ -36,6 +48,21 @@ async def list_engines(include_registries: bool = False, force_refresh: bool = F
             return {"engines": engines, "registries": registries} if include_registries else engines
 
     return await asyncio.to_thread(rows)
+
+
+@router.get("/logo/{filename}")
+async def engine_logo(filename: str):
+    """Serve a logo file from the configured local registry's logos/ directory."""
+    if "/" in filename or "\\" in filename or filename.startswith("."):
+        raise HTTPException(status_code = 400, detail = "Invalid logo name.")
+    source = engine_registry.configured_local_source()
+    if source is None:
+        raise HTTPException(status_code = 404, detail = "Local registry not configured.")
+    root = (source.path.parent / "logos").resolve()
+    path = (root / Path(filename).name).resolve()
+    if path.parent != root or not path.is_file():
+        raise HTTPException(status_code = 404, detail = "Logo not found.")
+    return FileResponse(path, media_type = _LOGO_MEDIA.get(path.suffix.lower(), "application/octet-stream"))
 
 
 class CommunityRegistryLink(BaseModel):

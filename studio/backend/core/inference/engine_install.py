@@ -1323,6 +1323,23 @@ def installed(engine: str) -> dict | None:
         return None
 
 
+def _logo_url(logo: str | None, source) -> str | None:
+    """Resolve a registry logo filename to a URL the frontend can render.
+
+    Local registries serve the file from <registry_dir>/logos/<name>; GitHub
+    registries expose it as a raw file in their repository (no proxy needed).
+    """
+    if not logo or source is None:
+        return None
+    from urllib.parse import quote
+    if getattr(source, "id", "") == "local":
+        return f"/api/engines/logo/{quote(logo)}"
+    repo = (getattr(source, "name", "") or "").strip()
+    if "/" in repo and not repo.lower().startswith("local"):
+        return f"https://raw.githubusercontent.com/{repo}/HEAD/logos/{quote(logo)}"
+    return None
+
+
 def _capabilities_of(engine) -> dict:
     """Serialize a recipe's declared capabilities for the frontend; empty if none."""
     caps = getattr(engine, "capabilities", None)
@@ -1369,6 +1386,8 @@ def status(engine: str) -> dict:
         "engine": engine,
         "name": ENGINE_NAMES[engine],
         "badge": server.badge if server is not None else None,
+        "logo": getattr(server, "logo", None) if server is not None else None,
+        "logo_url": _logo_url(getattr(server, "logo", None), source),
         "capabilities": _capabilities_of(server),
         "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
         "formats": list((runtime or server).formats) if server is not None else ["safetensors"],
