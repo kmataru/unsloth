@@ -148,7 +148,8 @@ test("Official lists an installed engine whose active recipe comes from Local", 
 test("registry settings load local logos with authentication and retry on catalog refresh", () => {
   const settings = readSrc("features/model-picker/components/inference-engines.tsx");
   const logo = readSrc("features/model-picker/components/registry-engine-logo.tsx");
-  assert.ok(settings.includes("<RegistryEngineLogo logo={engine.logo_url}"));
+  assert.match(settings, /<RegistryEngineLogo\s+logo=\{engine\.logo_url\}/);
+  assert.ok(settings.includes("<ApiProviderLogo providerType={undefined} name={nameOf(engine)}"));
   assert.ok(logo.includes("authFetch(localLogo, {"));
   assert.ok(logo.includes('cache: "no-store"'));
   assert.ok(logo.includes('addEventListener("studio-engines-changed", changed)'));

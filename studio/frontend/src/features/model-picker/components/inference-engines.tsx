@@ -16,6 +16,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useIsAccountOwner } from "@/features/auth";
+import { ApiProviderLogo } from "@/features/chat/api-provider-logo";
 import { RAISED_SURFACE } from "@/features/library/surface";
 import { FullInstallDialog } from "@/features/settings/components/full-install-dialog";
 import { useFullInstallUpgrade } from "@/hooks/use-full-install-upgrade";
@@ -431,9 +432,13 @@ export function InferenceEnginesSection({
       key={engine.engine}
       label={nameOf(engine)}
       icon={
-        engine.logo_url ? (
-          <RegistryEngineLogo logo={engine.logo_url} className="h-6 w-6" />
-        ) : undefined
+        <RegistryEngineLogo
+          logo={engine.logo_url}
+          className="size-6"
+          fallback={
+            <ApiProviderLogo providerType={undefined} name={nameOf(engine)} className="size-6" />
+          }
+        />
       }
       badge={<EngineStageBadge engine={engine.engine} label={engine.badge} />}
       description={engineNote(engine)}
