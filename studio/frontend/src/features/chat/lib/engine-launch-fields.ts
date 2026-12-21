@@ -3,7 +3,11 @@
 
 import type { LoadModelRequest } from "../types/api";
 import type { InferenceParams } from "../types/runtime";
-import { isManagedEngineId, isStackEngine } from "../../../lib/managed-engine.ts";
+import {
+  engineLaunchCapabilities,
+  isManagedEngineId,
+  isStackEngine,
+} from "../../../lib/managed-engine.ts";
 
 export type EngineLaunchFields = Required<
   Pick<
@@ -22,26 +26,26 @@ const STACK_LAUNCH_DEFAULTS = {
   engine_gpu_memory_utilization: null,
 } as const;
 
-const STRATA_LAUNCH_DEFAULTS = {
-  engine_mtp: "auto",
-  engine_parallel_requests: null,
-} as const;
-
 export const DEFAULT_ENGINE_LAUNCH_FIELDS: EngineLaunchFields = {
   ...STACK_LAUNCH_DEFAULTS,
-  ...STRATA_LAUNCH_DEFAULTS,
+  engine_mtp: "auto",
+  engine_parallel_requests: null,
 };
 
 export function nonStackEngineFields(engine: unknown) {
-  const strata = engine === "strata" ? {} : STRATA_LAUNCH_DEFAULTS;
+  const capabilities = engineLaunchCapabilities(engine);
+  const unsupported = {
+    ...(!capabilities.mtp && { engine_mtp: "auto" as const }),
+    ...(!capabilities.parallel_requests && { engine_parallel_requests: null }),
+  };
   return isManagedEngineId(engine) && !isStackEngine(engine)
     ? {
         engine_precision: "auto" as const,
         engine_parallelism: "tensor" as const,
         ...STACK_LAUNCH_DEFAULTS,
-        ...strata,
+        ...unsupported,
       }
-    : strata;
+    : unsupported;
 }
 
 export function engineLaunchFieldsFromParams(

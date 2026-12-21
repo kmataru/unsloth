@@ -5,6 +5,7 @@ import { normalizeTensorSplit } from "@/hooks/gpu-tensor-split";
 import type { GpuIndexKind } from "@/hooks/use-gpu-info";
 import {
   type InferenceEngineId,
+  engineLaunchCapabilities,
   isManagedEngineId,
   isStackEngine,
 } from "../../../lib/managed-engine.ts";
@@ -1203,6 +1204,7 @@ function normalizeV1(partial: RawConfig): PerModelConfig {
       : null;
   const engine = isManagedEngineId(partial.engine) ? partial.engine : "auto";
   const stackOptions = engine === "auto" || isStackEngine(engine);
+  const capabilities = engineLaunchCapabilities(engine);
   return {
     engineParallelism: stackOptions && (partial.engineParallelism === "pipeline" || partial.engineParallelism === "data")
       ? partial.engineParallelism : "tensor",
@@ -1218,11 +1220,13 @@ function normalizeV1(partial: RawConfig): PerModelConfig {
       ? normalizeEngineGpuMemoryUtilization(partial.engineGpuMemoryUtilization)
       : null,
     engineMtp:
-      engine === "strata" && (partial.engineMtp === "on" || partial.engineMtp === "off")
+      capabilities.mtp && (partial.engineMtp === "on" || partial.engineMtp === "off")
         ? partial.engineMtp
         : "auto",
     engineParallelRequests:
-      engine === "strata" ? normalizeEngineParallelRequests(partial.engineParallelRequests) : null,
+      capabilities.parallel_requests
+        ? normalizeEngineParallelRequests(partial.engineParallelRequests)
+        : null,
     loadIn4bit: partial.loadIn4bit !== false,
     customContextLength:
       typeof partial.customContextLength === "number" &&

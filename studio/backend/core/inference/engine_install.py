@@ -1323,6 +1323,12 @@ def installed(engine: str) -> dict | None:
         return None
 
 
+def _capabilities_of(engine) -> dict:
+    """Serialize a recipe's declared capabilities for the frontend; empty if none."""
+    caps = getattr(engine, "capabilities", None)
+    return caps.model_dump() if caps is not None else {}
+
+
 def status(engine: str) -> dict:
     info = installed(engine)
     try:
@@ -1363,6 +1369,7 @@ def status(engine: str) -> dict:
         "engine": engine,
         "name": ENGINE_NAMES[engine],
         "badge": server.badge if server is not None else None,
+        "capabilities": _capabilities_of(server),
         "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
         "formats": list((runtime or server).formats) if server is not None else ["safetensors"],
         "version": wanted["version"],

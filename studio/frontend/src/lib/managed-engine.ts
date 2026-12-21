@@ -34,16 +34,44 @@ export function isGgufEngine(value: unknown): boolean {
   return value === "strata";
 }
 
-type EngineNameRow = { engine: string; name?: string | null };
-let knownEngines: readonly EngineNameRow[] = [];
+export interface EngineCapabilities {
+  speculative_decoding?: boolean;
+  tool_calling?: boolean;
+  int4_pipeline_constraint?: boolean;
+  lora_alias_collision?: boolean;
+  max_port?: number | null;
+  kv_cache_fp8_with_lora?: boolean;
+  thought_closers?: string[];
+  mtp?: boolean;
+  parallel_requests?: boolean;
+}
 
-export function rememberEngineNames(engines: readonly EngineNameRow[]): void {
+type EngineCatalogRow = {
+  engine: string;
+  name?: string | null;
+  capabilities?: EngineCapabilities | null;
+};
+let knownEngines: readonly EngineCatalogRow[] = [];
+
+export function rememberEngineCatalog(engines: readonly EngineCatalogRow[]): void {
   knownEngines = engines;
+}
+
+export function engineLaunchCapabilities(
+  engine: unknown,
+  capabilities = knownEngines.find((row) => row.engine === engine)?.capabilities,
+) {
+  // Built-in Strata and older backends omit these fields. Explicit false still wins.
+  const legacySupport = engine === "strata";
+  return {
+    mtp: capabilities?.mtp ?? legacySupport,
+    parallel_requests: capabilities?.parallel_requests ?? legacySupport,
+  };
 }
 
 export function engineDisplayName(
   id: ManagedEngineId,
-  engines: readonly EngineNameRow[] = knownEngines,
+  engines: readonly EngineCatalogRow[] = knownEngines,
 ): string {
   const name = engines.find((row) => row.engine === id)?.name?.trim();
   if (name) return name;

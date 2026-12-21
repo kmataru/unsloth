@@ -4,12 +4,15 @@
 import { authFetch } from "@/features/auth";
 import { readFastApiError } from "@/lib/format-fastapi-error";
 import {
+  type EngineCapabilities,
   type InferenceEngineId,
   type ManagedEngineId,
   engineLoadsModel,
   isStackEngine,
-  rememberEngineNames,
+  rememberEngineCatalog,
 } from "../../../lib/managed-engine.ts";
+
+export type { EngineCapabilities } from "../../../lib/managed-engine.ts";
 
 export type InferenceEngine = InferenceEngineId;
 type BuiltinEngineReferences = Record<string, string | null>;
@@ -33,6 +36,8 @@ export interface EngineStatus {
   engine: ManagedEngineId;
   name?: string;
   badge?: string | null;
+  /** Declarative behavior flags from the registry recipe; absent on older backends/built-ins. */
+  capabilities?: EngineCapabilities | null;
   registry_source?: { id: string; name: string } | null;
   formats?: string[];
   version: string;
@@ -190,7 +195,7 @@ export async function listEngines(): Promise<EngineStatus[]> {
     );
   }
   const engines: EngineStatus[] = await response.json();
-  rememberEngineNames(engines);
+  rememberEngineCatalog(engines);
   return engines;
 }
 
@@ -207,7 +212,7 @@ export async function listEngineCatalog(forceRefresh = false): Promise<{
     );
   }
   const catalog = await response.json();
-  rememberEngineNames(catalog.engines);
+  rememberEngineCatalog(catalog.engines);
   if (forceRefresh) window.dispatchEvent(new Event("studio-engines-changed"));
   return catalog;
 }

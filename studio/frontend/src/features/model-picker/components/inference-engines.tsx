@@ -35,6 +35,7 @@ import { type Ref, useEffect, useRef, useState } from "react";
 import {
   engineDisplayName,
   engineGpusPickable,
+  engineLaunchCapabilities,
   engineStage,
   isStackEngine,
 } from "@/lib/managed-engine";
@@ -591,6 +592,7 @@ export function InferenceEnginePicker({
       ? [devices[0].index]
       : [0];
   const selected = engines.find((engine) => engine.engine === value);
+  const capabilities = engineLaunchCapabilities(value, selected?.capabilities);
   const ready = value === "auto" || isEngineReady(selected);
   const stackOptions = isStackEngine(value);
   useEffect(() => {
@@ -911,79 +913,79 @@ export function InferenceEnginePicker({
               </div>
             </>
           )}
-          {selected.engine === "strata" && (
-            <>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-ui-13">
-                  <span>{t("managedEngines.strataMtp")}</span>
-                  <Select
-                    value={mtp}
-                    onValueChange={(value) => onMtpChange?.(value as typeof mtp)}
+          {capabilities.mtp && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-3 text-ui-13">
+                <span>{t("managedEngines.strataMtp")}</span>
+                <Select
+                  value={mtp}
+                  onValueChange={(value) => onMtpChange?.(value as typeof mtp)}
+                >
+                  <SelectTrigger
+                    className="w-44"
+                    aria-label={t("managedEngines.strataMtp")}
                   >
-                    <SelectTrigger
-                      className="w-44"
-                      aria-label={t("managedEngines.strataMtp")}
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">
-                        {t("managedEngines.strataAuto")}
-                      </SelectItem>
-                      <SelectItem value="on">
-                        {t("managedEngines.strataOn")}
-                      </SelectItem>
-                      <SelectItem value="off">
-                        {t("managedEngines.strataOff")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <p className="text-ui-12 text-muted-foreground">
-                  {t("managedEngines.strataMtpHelp")}
-                </p>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">
+                      {t("managedEngines.strataAuto")}
+                    </SelectItem>
+                    <SelectItem value="on">
+                      {t("managedEngines.strataOn")}
+                    </SelectItem>
+                    <SelectItem value="off">
+                      {t("managedEngines.strataOff")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-ui-13">
-                  <span>{t("managedEngines.strataParallel")}</span>
-                  <Select
-                    value={parallelRequests == null ? "auto" : String(parallelRequests)}
-                    onValueChange={(value) =>
-                      onParallelRequestsChange?.(
-                        value === "auto" ? null : Number(value),
-                      )
-                    }
+              <p className="text-ui-12 text-muted-foreground">
+                {t("managedEngines.strataMtpHelp")}
+              </p>
+            </div>
+          )}
+          {capabilities.parallel_requests && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-3 text-ui-13">
+                <span>{t("managedEngines.strataParallel")}</span>
+                <Select
+                  value={parallelRequests == null ? "auto" : String(parallelRequests)}
+                  onValueChange={(value) =>
+                    onParallelRequestsChange?.(
+                      value === "auto" ? null : Number(value),
+                    )
+                  }
+                >
+                  <SelectTrigger
+                    className="w-44"
+                    aria-label={t("managedEngines.strataParallel")}
                   >
-                    <SelectTrigger
-                      className="w-44"
-                      aria-label={t("managedEngines.strataParallel")}
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">
-                        {t("managedEngines.strataAuto")}
-                      </SelectItem>
-                      {[
-                        ...new Set([
-                          ...STRATA_PARALLEL_CHOICES,
-                          ...(parallelRequests == null ? [] : [parallelRequests]),
-                        ]),
-                      ]
-                        .sort((a, b) => a - b)
-                        .map((count) => (
-                          <SelectItem key={count} value={String(count)}>
-                            {count}
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <p className="text-ui-12 text-muted-foreground">
-                  {t("managedEngines.strataParallelHelp")}
-                </p>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">
+                      {t("managedEngines.strataAuto")}
+                    </SelectItem>
+                    {[
+                      ...new Set([
+                        ...STRATA_PARALLEL_CHOICES,
+                        ...(parallelRequests == null ? [] : [parallelRequests]),
+                      ]),
+                    ]
+                      .sort((a, b) => a - b)
+                      .map((count) => (
+                        <SelectItem key={count} value={String(count)}>
+                          {count}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
               </div>
-            </>
+              <p className="text-ui-12 text-muted-foreground">
+                {t("managedEngines.strataParallelHelp")}
+              </p>
+            </div>
           )}
           <EngineInstall
             key={selected.engine}

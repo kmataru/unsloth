@@ -16,7 +16,7 @@ const {
   engineDisplayName,
   isManagedEngineId,
   isStackEngine,
-  rememberEngineNames,
+  rememberEngineCatalog,
 } = await import("../src/lib/managed-engine.ts");
 const {
   enginesForModel,
@@ -150,9 +150,9 @@ test("an engine is listed under the name the API gives it", () => {
     "strata",
   );
   assert.equal(engineDisplayName("toString", []), "toString");
-  rememberEngineNames([VLLM, TABBY]);
+  rememberEngineCatalog([VLLM, TABBY]);
   assert.equal(engineDisplayName("tabbyapi"), "ExLlamaV3");
-  rememberEngineNames([]);
+  rememberEngineCatalog([]);
   assert.equal(engineDisplayName("tabbyapi"), "tabbyapi");
 });
 

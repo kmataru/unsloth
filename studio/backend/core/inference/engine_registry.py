@@ -180,6 +180,20 @@ class Readiness(_Schema):
         return self
 
 
+class Capabilities(_Schema):
+    """Declarative per-engine behavior flags Studio reads instead of hard-coded engine-ID checks."""
+
+    speculative_decoding: bool = False
+    tool_calling: bool = False
+    int4_pipeline_constraint: bool = False
+    lora_alias_collision: bool = False
+    max_port: int | None = None
+    kv_cache_fp8_with_lora: bool = False
+    thought_closers: list[str] = Field(default_factory = list)
+    mtp: bool = False
+    parallel_requests: bool = False
+
+
 class EngineEntry(_Schema):
     id: _Slug
     name: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
@@ -189,6 +203,7 @@ class EngineEntry(_Schema):
     reject_quantizations: list[_Slug] = Field(default_factory = list)
     gpu_selection: Literal["studio", "physical", "automatic"] = "studio"
     single_gpu: bool = False
+    capabilities: Capabilities = Field(default_factory = Capabilities)
     readiness: Readiness = Field(default_factory = Readiness)
     launch: LaunchCommand | None = None
     variants: Annotated[list[RecipeVariant], Field(min_length = 1)]

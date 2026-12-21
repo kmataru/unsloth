@@ -66,6 +66,7 @@ class RecipeEngine(ServerEngine):
         self.id = entry.id
         self.name = entry.name
         self.badge = entry.badge
+        self.capabilities = entry.capabilities
         self.version = entry.version
         self.formats = tuple(entry.formats)
         self.single_gpu = entry.single_gpu

@@ -21,7 +21,12 @@ import {
 } from "@/lib/speculative-modes";
 
 import type { InferenceStatusResponse } from "../types/api";
-import { isGgufEngine, isManagedEngineId, isStackEngine } from "../../../lib/managed-engine.ts";
+import {
+  engineLaunchCapabilities,
+  isGgufEngine,
+  isManagedEngineId,
+  isStackEngine,
+} from "../../../lib/managed-engine.ts";
 import { isCpuFallbackReason } from "./gpu-placement";
 
 type ResidentRuntime = Pick<
@@ -600,11 +605,12 @@ export function residentRuntimeMatchesConfig(
     status.load_in_4bit !== (config.loadIn4bit !== false)
   )
     return false;
+  const capabilities = engineLaunchCapabilities(status.engine);
   if (
-    status.engine === "strata" &&
-    ((status.engine_mtp ?? "auto") !== (config.engineMtp ?? "auto") ||
-      (status.engine_parallel_requests ?? null) !==
-        (config.engineParallelRequests ?? null))
+    (capabilities.mtp &&
+      (status.engine_mtp ?? "auto") !== (config.engineMtp ?? "auto")) ||
+    (capabilities.parallel_requests &&
+      (status.engine_parallel_requests ?? null) !== (config.engineParallelRequests ?? null))
   )
     return false;
   if (isManagedEngineId(status.engine) && status.is_gguf !== true) {

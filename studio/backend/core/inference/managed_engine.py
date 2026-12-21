@@ -39,7 +39,7 @@ from .engine_install import (
     stale,
     support_reason,
 )
-from .engine_specs import SERVER_ENGINES, STACK_ENGINES, Launch, model_format
+from .engine_specs import SERVER_ENGINES, STACK_ENGINES, Launch, engine_capability, model_format
 from .chat_template_helpers import INLINE_THOUGHT_PAIRS, compile_runtime_chat_template
 from .managed_engine_log import ManagedEngineLog
 from .engine_adapters import (
@@ -564,7 +564,7 @@ def validate_model(
         and quant.get("load_in_8bit", False),
         "load_format": "bitsandbytes"
         if quant.get("quant_method") == "bitsandbytes"
-        or (engine == "vllm" and precision == "int4" and parallelism != "pipeline")
+        or (engine_capability(engine, "int4_pipeline_constraint") and precision == "int4" and parallelism != "pipeline")
         else "auto",
     }
     # Unset options stay out of the dict, so a default load keeps today's argv and cache key.
@@ -621,7 +621,7 @@ def validate_model(
                 "Choose Model default for KV cache on this GPU."
             )
     metadata = metadata.get("text_config") or metadata
-    if engine == "sglang" and kv_cache_dtype == "fp8" and metadata.get("kv_lora_rank"):
+    if engine_capability(engine, "kv_cache_fp8_with_lora") and kv_cache_dtype == "fp8" and metadata.get("kv_lora_rank"):
         # Studio pins SGLang to the Triton attention backend, whose MLA path has no FP8 KV cache.
         raise ValueError(
             "SGLang cannot use an FP8 KV cache with this model's attention. "
@@ -1109,9 +1109,9 @@ class ManagedEngine:
                 self.server = installed_server(self.engine, info)
                 if not can_restore_recipe(self.engine, info):
                     raise RuntimeError("The engine recipe changed. Update the engine in Settings.")
-                port = _free_port(_PORT_LIMIT if self.engine == "sglang" else None)
+                port = _free_port(_PORT_LIMIT if engine_capability(self.engine, "max_port") else None)
                 self.base_url = f"http://127.0.0.1:{port}"
-                if self.engine == "sglang" and model_path and ":" in model:
+                if engine_capability(self.engine, "lora_alias_collision") and model_path and ":" in model:
                     # SGLang reserves colons for LoRA aliases. Keep the real path separate.
                     model = "unsloth-local-" + hashlib.sha256(model.encode()).hexdigest()[:16]
                 picks = self.server is not None and self.server.picks_context

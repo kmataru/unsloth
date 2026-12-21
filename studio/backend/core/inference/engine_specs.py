@@ -185,6 +185,27 @@ def register(engine: ServerEngine) -> ServerEngine:
     return engine
 
 
+# Capabilities of the built-in engines that are not loaded from a registry recipe. A
+# registry-loaded engine carries its own `capabilities`; this table covers the built-in
+# stack/managed engines so capability reads behave identically on both paths, and lets a new
+# registry engine opt in by declaring the same flags without touching managed_engine.py.
+_BUILTIN_CAPABILITIES = {
+    "vllm": {"int4_pipeline_constraint": True},
+    "sglang": {"lora_alias_collision": True, "max_port": True, "kv_cache_fp8_with_lora": True},
+}
+
+
+def engine_capability(engine_id: str, name: str, default=False):
+    """Read a declared capability for an engine id.
+
+    Prefers the registered engine's own `capabilities` (registry recipes); falls back to the
+    built-in table so stack/managed engines keep today's behavior when not recipe-loaded."""
+    caps = getattr(SERVER_ENGINES.get(engine_id), "capabilities", None)
+    if caps is not None:
+        return getattr(caps, name, default)
+    return _BUILTIN_CAPABILITIES.get(engine_id, {}).get(name, default)
+
+
 def server_engine(name: Any) -> Optional[ServerEngine]:
     return SERVER_ENGINES.get(name) if isinstance(name, str) else None
 
