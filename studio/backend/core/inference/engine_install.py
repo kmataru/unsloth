@@ -26,14 +26,12 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 PRECISIONS = ("auto", "bf16", "fp16", "int4", "int8", "fp8")
-from .engine_registry import load_configured_registry
 from .engine_specs import INSTALLED_MARKER, SERVER_ENGINES, STACK_ENGINES, ServerEngine, engine_names
 from .engine_strata import (
     FULL_INSTALL_REQUIRED as STRATA_FULL_INSTALL_REQUIRED,
     has_install_model_data,
 )
 
-load_configured_registry()
 ENGINE_NAMES = {"vllm": "vLLM", "sglang": "SGLang", **engine_names()}
 PROFILES = {
     "vllm": {
@@ -1341,8 +1339,7 @@ def _logo_url(logo: str | None, source) -> str | None:
         return None
     from urllib.parse import quote
     if source.is_local:
-        prefix = "" if source.id == "local" else f"{source.id}/"
-        return f"/api/engines/logo/{prefix}{quote(logo)}"
+        return f"/api/engines/logo/{source.id}/{quote(logo)}"
     repo = (getattr(source, "name", "") or "").strip()
     if "/" in repo and not repo.lower().startswith("local"):
         return f"https://raw.githubusercontent.com/{repo}/HEAD/logos/{quote(logo)}"

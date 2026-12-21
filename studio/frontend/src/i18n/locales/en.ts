@@ -735,7 +735,6 @@ export const en = {
     registryUnavailable: "Could not load engines.yaml from GitHub.",
     registryCached: "Could not refresh this GitHub registry. Showing the last valid recipes.",
     registryEmpty: "This registry contains no engines.",
-    localRegistryUnconfigured: "Set UNSLOTH_ENGINE_REGISTRY to a local engines.yaml file to use this tab.",
     localRegistryUnavailable: "Could not read the configured local registry.",
     localRegistryCached: "Could not refresh the local registry. Showing the last valid recipes.",
     registryCheckFailed: "Some registries could not be checked. See More engines for details.",

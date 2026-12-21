@@ -270,31 +270,6 @@ def _load(source: GithubRegistry) -> None:
                 _LOG.warning("Could not cache registry %s", source.repository, exc_info = True)
 
 
-def _load_local() -> None:
-    source = engine_registry.configured_local_source()
-    if source is None:
-        return
-    with registry_lock:
-        reserved = {"auto", "default"} | {
-            key for key, engine in SERVER_ENGINES.copy().items()
-            if _source_id(engine) != source.info.id
-            and not (key in REGISTRY_ENGINE_IDS and _source_id(engine) == "official")
-        }
-    try:
-        contents = engine_registry.load_registry(source, reserved)
-        with registry_lock:
-            _replace_recipes(source.info.id, contents.engines)
-            engine_registry.local_registry_builtins = contents.builtins
-            engine_registry.local_registry_status = "ready"
-    except (OSError, RuntimeError, ValueError, yaml.YAMLError, RecursionError) as exc:
-        _LOG.info("Could not refresh local engine registry: %s", exc)
-        with registry_lock:
-            last_status = engine_registry.local_registry_status
-            engine_registry.local_registry_status = (
-                "cached" if last_status in ("ready", "cached") else "error"
-            )
-
-
 def _folder_source(folder: Path) -> LocalRegistrySource:
     key = hashlib.sha256(os.path.normcase(str(folder)).encode()).hexdigest()[:32]
     return LocalRegistrySource(folder / "engines.yaml", f"local-folder-{key}")
@@ -366,7 +341,6 @@ def _load_all(sources: tuple[GithubRegistry, ...], job: Future[None]) -> None:
     try:
         with ThreadPoolExecutor(max_workers = 4) as executor:
             remote_checks = executor.map(_load, sources)
-            _load_local()
             with registry_lock:
                 local_entries = tuple(_local_sources.values())
             for entry in local_entries:
@@ -432,8 +406,6 @@ def catalog(*, include_local_paths: bool = False) -> dict:
     start()
     with registry_lock:
         return {
-            "local_status": engine_registry.local_registry_status,
-            "local_builtins": engine_registry.local_registry_builtins,
             "local_folders": [entry.describe(include_local_paths) for entry in _local_sources.values()],
             "official": _sources["official"].describe(),
             "community": [source.describe() for source in _sources.values() if not source.official],
@@ -472,10 +444,7 @@ def change_local_folder(*, source_id: str | None = None, folder: str | None = No
             next_id = next_entry.source.id
             if next_id == source_id:
                 return
-            configured = engine_registry.configured_local_source()
-            if next_id in _local_sources or (
-                configured is not None and configured.path.expanduser().resolve() == next_entry.source.path
-            ):
+            if next_id in _local_sources:
                 raise RegistryConflict("This local registry folder is already configured.")
             if source_id is None and len(_local_sources) >= _MAX_LOCAL_REGISTRIES:
                 raise RegistryConflict("The local registry list is full.")

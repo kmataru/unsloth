@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import logging
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from string import Template
@@ -14,15 +12,11 @@ from typing import Annotated, Literal, Protocol
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from .engine_specs import SERVER_ENGINES, EngineRegistrySource, ServerEngine
+from .engine_specs import EngineRegistrySource, ServerEngine
 
-REGISTRY_ENV = "UNSLOTH_ENGINE_REGISTRY"
 _MAX_REGISTRY_BYTES = 256 * 1024
-_LOG = logging.getLogger(__name__)
-local_registry_status = "unconfigured"
-local_registry_builtins: dict[str, str | None] = {}
 
 
 class RegistrySource(Protocol):
@@ -305,32 +299,3 @@ def parse_registry(
         # A reference may name an engine that only exists in a newer Studio.
         references[reference.id] = reference.badge
     return RegistryContents(engines, references)
-
-
-def load_configured_registry() -> None:
-    global local_registry_status, local_registry_builtins
-    source = configured_local_source()
-    if source is None:
-        return
-    try:
-        contents = load_registry(
-            source,
-            set(SERVER_ENGINES) | {"auto", "default"},
-        )
-    except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
-        detail = (
-            exc.json(include_input = False, include_url = False)
-            if isinstance(exc, ValidationError)
-            else str(exc)
-        )
-        _LOG.warning("Could not load %s at %s. Check the registry file: %s", REGISTRY_ENV, source.path, detail)
-        local_registry_status = "error"
-        return
-    SERVER_ENGINES.update(contents.engines)
-    local_registry_builtins = contents.builtins
-    local_registry_status = "ready"
-
-
-def configured_local_source() -> LocalRegistrySource | None:
-    path = os.environ.get(REGISTRY_ENV, "").strip()
-    return LocalRegistrySource(Path(path)) if path else None

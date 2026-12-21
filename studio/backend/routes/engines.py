@@ -53,11 +53,6 @@ async def list_engines(include_registries: bool = False, force_refresh: bool = F
     return await asyncio.to_thread(rows)
 
 
-@router.get("/logo/{filename}")
-async def engine_logo(filename: str):
-    return _registry_logo(engine_registry.configured_local_source(), filename)
-
-
 @router.get("/logo/{source_id}/{filename}")
 async def local_registry_logo(source_id: str, filename: str):
     source = await asyncio.to_thread(remote_engine_registries.local_folder_source, source_id)

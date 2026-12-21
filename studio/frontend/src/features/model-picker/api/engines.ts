@@ -36,8 +36,6 @@ export interface LocalEngineRegistry {
 }
 
 export interface EngineRegistries {
-  local_status: "unconfigured" | "ready" | "cached" | "error";
-  local_builtins?: BuiltinEngineReferences;
   local_folders?: LocalEngineRegistry[];
   official: GitHubEngineRegistry;
   community: GitHubEngineRegistry[];
@@ -114,7 +112,6 @@ export function groupEnginesByRegistry(
     const builtInById = new Map(builtIn.map((engine) => [engine.engine, engine]));
     const enginesById = new Map(engines.map((engine) => [engine.engine, engine]));
     const sources = [
-      { id: "local", name: "Local registry", builtins: catalog.local_builtins, engine_ids: [] },
       ...(catalog.local_folders ?? []).map((source) => ({ ...source, engine_ids: [] })),
       catalog.official,
       ...catalog.community,

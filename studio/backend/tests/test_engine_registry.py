@@ -4,9 +4,6 @@
 import hashlib
 import io
 import json
-import os
-import subprocess
-import sys
 import tarfile
 import threading
 import zipfile
@@ -31,7 +28,7 @@ from core.inference.engine_specs import REGISTRY_ENGINE_IDS, Launch
 @pytest.fixture
 def registry_file(tmp_path):
     def write(*entries, schema_version = 2, builtins = None):
-        path = tmp_path / "engine registry.yaml"
+        path = tmp_path / "engines.yaml"
         data = {"schema_version": schema_version, "engines": list(entries)}
         if builtins is not None:
             data["builtins"] = builtins
@@ -71,42 +68,10 @@ def entry():
     }
 
 
-@pytest.mark.parametrize("configured", [False, True])
-def test_studio_registers_an_unknown_engine_before_listing(configured, registry_file, entry):
-    builtin_refs = [{"id": "vllm", "badge": " BETA "}, {"id": "next-engine", "badge": "Preview"}]
-    path = registry_file(entry, builtins = builtin_refs)
-    backend = str(Path(__file__).resolve().parents[1])
-    env = {**os.environ, "PYTHONPATH": backend}
-    env.pop(engine_registry.REGISTRY_ENV, None)
-    if configured:
-        env[engine_registry.REGISTRY_ENV] = str(path)
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            "import json; from core.inference import engine_install as install; "
-            "from core.inference.engine_specs import managed_engine_ids; "
-            "from core.inference.engine_registry import local_registry_builtins; "
-            "print(json.dumps(({entry: install.ENGINE_NAMES[entry] for entry in managed_engine_ids()}, "
-            "local_registry_builtins)))",
-        ],
-        env = env,
-        capture_output = True,
-        text = True,
-        check = True,
-        timeout = 30,
-    )
-    engines, references = json.loads(result.stdout.splitlines()[-1])
-    assert not (REGISTRY_ENGINE_IDS & engines.keys())
-    assert engines.get(entry["id"]) == (entry["name"] if configured else None)
-    assert references == ({"vllm": "BETA", "next-engine": "Preview"} if configured else {})
-
-
 @pytest.mark.parametrize(
     "failure", ["missing", "malformed", "version", "duplicate-id", "reserved-id", "unknown-variable"]
 )
-def test_bad_registry_keeps_built_in_engines(failure, registry_file, entry, monkeypatch, caplog):
+def test_invalid_local_folder_does_not_change_the_catalog(failure, registry_file, entry, github_registries):
     if failure == "version":
         path = registry_file(entry, schema_version = 1)
     elif failure == "duplicate-id":
@@ -116,17 +81,16 @@ def test_bad_registry_keeps_built_in_engines(failure, registry_file, entry, monk
     elif failure == "unknown-variable":
         entry["launch"]["argv"].append("${argv_secret}")
         path = registry_file({**entry, "id": "other-id"}, entry)
+    elif failure == "missing":
+        path = registry_file(entry).parent / "missing" / "engines.yaml"
     else:
         path = registry_file(entry)
-        if failure == "missing":
-            path = path.with_name("missing.yaml")
-        else:
-            path.write_text("schema_version: [", encoding = "utf-8")
-    monkeypatch.setenv(engine_registry.REGISTRY_ENV, str(path))
-    before = dict(engine_registry.SERVER_ENGINES)
-    engine_registry.load_configured_registry()
-    assert engine_registry.SERVER_ENGINES == before
-    assert "Could not load UNSLOTH_ENGINE_REGISTRY" in caplog.text
+        path.write_text("schema_version: [", encoding = "utf-8")
+    before = dict(remote.SERVER_ENGINES)
+    with pytest.raises(remote.RegistryUnavailable):
+        remote.change_local_folder(folder = str(path.parent))
+    assert remote.SERVER_ENGINES == before
+    assert remote.catalog()["local_folders"] == []
 
 
 def test_duplicate_registry_fields_fail(registry_file, entry):
@@ -158,9 +122,8 @@ def test_force_refresh_checks_local_official_and_community_sources(
 ):
     official, _ = github_registries
     path = registry_file(entry)
-    monkeypatch.setenv(engine_registry.REGISTRY_ENV, str(path))
-    monkeypatch.setattr(engine_registry, "local_registry_status", "unconfigured")
-    monkeypatch.setattr(engine_registry, "local_registry_builtins", {})
+    remote.change_local_folder(folder = str(path.parent))
+    local_id = next(iter(remote._local_sources))
     documents = {official.repository: path.read_text(encoding = "utf-8")}
     documents["test/community"] = documents[official.repository]
     monkeypatch.setattr(remote, "_download", documents.__getitem__)
@@ -170,7 +133,7 @@ def test_force_refresh_checks_local_official_and_community_sources(
         engine.registry_source.id: engine.id
         for engine in remote.SERVER_ENGINES.values() if engine.name == entry["name"]
     }
-    assert registered.keys() == {"local", "official", "test:community"}
+    assert registered.keys() == {local_id, "official", "test:community"}
     assert {remote.SERVER_ENGINES[key].version for key in registered.values()} == {entry["version"]}
 
     documents[official.repository] = yaml.safe_dump({
@@ -179,9 +142,9 @@ def test_force_refresh_checks_local_official_and_community_sources(
     documents["test/community"] = "broken: yaml"
     registry_file({**entry, "version": "2"})
     remote.refresh()
-    assert remote.SERVER_ENGINES[registered["local"]].version == entry["version"]
+    assert remote.SERVER_ENGINES[registered[local_id]].version == entry["version"]
     remote.refresh(force = True)
-    assert remote.SERVER_ENGINES[registered["local"]].version == "2"
+    assert remote.SERVER_ENGINES[registered[local_id]].version == "2"
     assert remote.SERVER_ENGINES[registered["official"]].version == "3"
     assert remote.SERVER_ENGINES[registered["test:community"]].version == entry["version"]
     assert remote.catalog()["community"][0]["status"] == "cached"
@@ -218,14 +181,12 @@ def test_official_recipe_uses_existing_install_id_without_overriding_local(
     assert not row["installed_recipe_available"]
 
     path = registry_file({**entry, "id": "vllm", "name": "Local vLLM"})
-    monkeypatch.setenv(engine_registry.REGISTRY_ENV, str(path))
-    monkeypatch.setattr(engine_registry, "local_registry_status", "unconfigured")
-    monkeypatch.setattr(engine_registry, "local_registry_builtins", {})
-    remote._load_local()
+    remote.change_local_folder(folder = str(path.parent))
+    local_id = next(iter(remote._local_sources))
     monkeypatch.setattr(remote, "_download", lambda _: text)
     remote._load(official)
     row = engine_install.status("vllm")
-    assert row["registry_source"]["id"] == "local"
+    assert row["registry_source"]["id"] == local_id
     assert row["installed"] and row["name"] == "Local vLLM"
     assert remote.catalog()["official"]["engine_ids"] == ["vllm"]
 
@@ -490,7 +451,7 @@ def test_recipe_changes_require_installing_the_new_recipe(registry_file, entry, 
     updated = engine_registry.load_registry(source, set()).engines[entry["id"]]
     assert first.version == updated.version
     assert first.digest() != updated.digest()
-    monkeypatch.setitem(engine_registry.SERVER_ENGINES, updated.id, updated)
+    monkeypatch.setitem(engine_install.SERVER_ENGINES, updated.id, updated)
     assert engine_install.can_restore_recipe(updated.id, {"profile_digest": updated.digest()})
     assert not engine_install.can_restore_recipe(updated.id, {"profile_digest": first.digest()})
 

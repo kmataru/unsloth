@@ -107,8 +107,12 @@ test("registry references reuse installed engines and keep badges scoped to the 
     builtins: { vllm: "Stable", sglang: "BETA", tabbyapi: "ALPHA", freetoken: "Ignored" },
   };
   const { builtIn, registries } = groupEnginesByRegistry([VLLM, TABBY, unavailable, freeToken], {
-    local_status: "ready",
-    local_builtins: { vllm: "BETA", "unknown-engine": "Future" },
+    local_folders: [{
+      id: "local",
+      name: "Local registry",
+      status: "ready",
+      builtins: { vllm: "BETA", "unknown-engine": "Future" },
+    }],
     official,
     community: [],
   });
@@ -130,7 +134,6 @@ test("Official lists an installed engine whose active recipe comes from Local", 
   const official = { id: "official", name: "Official registry" };
   const installed = { ...VLLM, registry_source: local };
   const { registries } = groupEnginesByRegistry([installed], {
-    local_status: "ready",
     official: {
       ...official,
       url: "https://github.com/org/repository",
@@ -153,7 +156,6 @@ test("registered host folders have their own Local engine groups", () => {
     row({ engine: "local-second-example", registry_source: second }),
   ];
   const { registries } = groupEnginesByRegistry(rows, {
-    local_status: "unconfigured",
     local_folders: [first, second],
     official: { id: "official", name: "Official", url: "https://github.com/org/repo", status: "ready" },
     community: [],

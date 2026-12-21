@@ -483,7 +483,6 @@ export function InferenceEnginesSection({
       </div>
     );
   };
-  const localRows = enginesIn("local");
   const localFolders = registries?.local_folders ?? [];
   return (
     <>
@@ -520,14 +519,9 @@ export function InferenceEnginesSection({
             )}
             {registryTab === "local" && (
               <>
-                {!registries && catalogMessage(t("managedEngines.registryLoading"))}
-                {registries?.local_status === "error" && catalogMessage(t("managedEngines.localRegistryUnavailable"))}
-                {registries?.local_status === "cached" && catalogMessage(t("managedEngines.localRegistryCached"))}
-                {localRows.map(renderRow)}
-                {registries?.local_status === "ready" && localRows.length === 0 &&
-                  catalogMessage(t("managedEngines.registryEmpty"))}
-                {registries?.local_status === "unconfigured" && localFolders.length === 0 &&
-                  catalogMessage(t("managedEngines.noLocalRegistries"))}
+                {!registries
+                  ? catalogMessage(t("managedEngines.registryLoading"))
+                  : localFolders.length === 0 && catalogMessage(t("managedEngines.noLocalRegistries"))}
                 {localFolders.map((source) => renderRegistry(source, true))}
               </>
             )}

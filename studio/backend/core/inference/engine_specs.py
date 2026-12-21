@@ -49,7 +49,7 @@ class EngineRegistrySource:
 
     @property
     def is_local(self) -> bool:
-        return self.id == "local" or self.directory is not None
+        return self.directory is not None
 
 
 class ServerEngine:
