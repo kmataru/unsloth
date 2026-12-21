@@ -45,6 +45,11 @@ INSTALLED_MARKER = ".unsloth-engine"
 class EngineRegistrySource:
     id: str
     name: str
+    directory: Path | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return self.id == "local" or self.directory is not None
 
 
 class ServerEngine:

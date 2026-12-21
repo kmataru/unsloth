@@ -44,6 +44,7 @@ import {
 import {
   type EngineStatus,
   type GitHubEngineRegistry,
+  type LocalEngineRegistry,
   hasPrecisionChoice,
   type InferenceEngine,
   changeEngine,
@@ -55,7 +56,7 @@ import {
   wslNoticeKey,
 } from "../api/engines";
 import { useEngines } from "../hooks/use-engines";
-import { CommunityEngineRegistries } from "./community-engine-registries";
+import { EngineRegistryManager } from "./engine-registry-manager";
 import { RegistryEngineLogo } from "./registry-engine-logo";
 
 const nameOf = (engine: EngineStatus) =>
@@ -399,8 +400,8 @@ function EngineStageBadge({
 
 export function InferenceEnginesSection({
   ref,
-  manageCommunity = false,
-}: { ref?: Ref<HTMLElement>; manageCommunity?: boolean } = {}) {
+  manageRegistries = false,
+}: { ref?: Ref<HTMLElement>; manageRegistries?: boolean } = {}) {
   const t = useT();
   const isOwner = useIsAccountOwner();
   const { engines, error, registries } = useEngines(true, false, true);
@@ -457,25 +458,33 @@ export function InferenceEnginesSection({
   const catalogMessage = (message: string) => (
     <p className="py-2 text-xs text-muted-foreground">{message}</p>
   );
-  const renderRegistry = (registry: GitHubEngineRegistry, showName = false) => {
+  const renderRegistry = (registry: GitHubEngineRegistry | LocalEngineRegistry, showName = false) => {
     const rows = enginesIn(registry.id);
     const status = registry.status;
+    const remote = "url" in registry;
     return (
       <div key={registry.id} className="border-border/60 py-2 not-first:border-t">
         {showName && <h3 className="text-sm font-medium">{registry.name}</h3>}
-        <a href={registry.url} target="_blank" rel="noreferrer"
-          className="break-all text-xs text-muted-foreground hover:underline">
-          {registry.url}
-        </a>
+        {remote && (
+          <a href={registry.url} target="_blank" rel="noreferrer"
+            className="break-all text-xs text-muted-foreground hover:underline">
+            {registry.url}
+          </a>
+        )}
         {status === "loading" && catalogMessage(t("managedEngines.registryLoading"))}
-        {status === "error" && catalogMessage(t("managedEngines.registryUnavailable"))}
-        {status === "cached" && catalogMessage(t("managedEngines.registryCached"))}
+        {status === "error" && catalogMessage(t(
+          remote ? "managedEngines.registryUnavailable" : "managedEngines.localRegistryUnavailable",
+        ))}
+        {status === "cached" && catalogMessage(t(
+          remote ? "managedEngines.registryCached" : "managedEngines.localRegistryCached",
+        ))}
         {status === "ready" && rows.length === 0 && catalogMessage(t("managedEngines.registryEmpty"))}
         {rows.map(renderRow)}
       </div>
     );
   };
   const localRows = enginesIn("local");
+  const localFolders = registries?.local_folders ?? [];
   return (
     <>
       <SettingsSection
@@ -485,58 +494,61 @@ export function InferenceEnginesSection({
       >
         {error && <p role="alert">{error}</p>}
         {builtIn.map(renderRow)}
-          <Tabs defaultValue="official">
-            <TabsList
-              unstyled
-              aria-label={t("managedEngines.title")}
-              className="flex flex-wrap justify-start gap-1"
-            >
-              {([
-                ["official", t("managedEngines.officialRegistry"), CheckmarkBadge01Icon],
-                ["community", t("managedEngines.communityRegistry"), UserGroupIcon],
-                ["local", t("managedEngines.localRegistry"), Folder01Icon],
-              ] as const).map(([id, label, icon]) => (
-                <TabsTrigger
-                  key={id}
-                  value={id}
-                  className="h-9 shrink-0 flex-none gap-1.5 px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
-                  indicatorClassName={cn(
-                    RAISED_SURFACE,
-                    "rounded-full dark:bg-accent",
-                  )}
-                >
-                  <HugeiconsIcon icon={icon} className="size-4" aria-hidden="true" />
-                  {label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-            <TabsContent value="local">
-              {registries?.local_status === "cached" && catalogMessage(t("managedEngines.localRegistryCached"))}
-              {localRows.map(renderRow)}
-              {localRows.length === 0 && registries?.local_status !== "cached" && catalogMessage(t(
-                !registries
-                  ? "managedEngines.registryLoading"
-                  : registries.local_status === "unconfigured"
-                    ? "managedEngines.localRegistryUnconfigured"
-                    : registries.local_status === "error"
-                      ? "managedEngines.localRegistryUnavailable"
-                      : "managedEngines.registryEmpty",
-              ))}
-            </TabsContent>
-            <TabsContent value="official">
-              {registries
-                ? renderRegistry(registries.official)
-                : catalogMessage(t("managedEngines.registryLoading"))}
-            </TabsContent>
-            <TabsContent value="community">
-              {registries?.community.map((source) => renderRegistry(source, true))}
-              {(!registries || registries.community.length === 0) && catalogMessage(t(
-                registries ? "managedEngines.noCommunityRegistries" : "managedEngines.registryLoading",
-              ))}
-            </TabsContent>
-          </Tabs>
+        <Tabs defaultValue="official">
+          <TabsList
+            unstyled
+            aria-label={t("managedEngines.title")}
+            className="flex flex-wrap justify-start gap-1"
+          >
+            {([
+              ["official", t("managedEngines.officialRegistry"), CheckmarkBadge01Icon],
+              ["community", t("managedEngines.communityRegistry"), UserGroupIcon],
+              ["local", t("managedEngines.localRegistry"), Folder01Icon],
+            ] as const).map(([id, label, icon]) => (
+              <TabsTrigger
+                key={id}
+                value={id}
+                className="h-9 shrink-0 flex-none gap-1.5 px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
+                indicatorClassName={cn(
+                  RAISED_SURFACE,
+                  "rounded-full dark:bg-accent",
+                )}
+              >
+                <HugeiconsIcon icon={icon} className="size-4" aria-hidden="true" />
+                {label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          <TabsContent value="official">
+            {registries
+              ? renderRegistry(registries.official)
+              : catalogMessage(t("managedEngines.registryLoading"))}
+          </TabsContent>
+          <TabsContent value="community">
+            {registries?.community.map((source) => renderRegistry(source, true))}
+            {(!registries || registries.community.length === 0) && catalogMessage(t(
+              registries ? "managedEngines.noCommunityRegistries" : "managedEngines.registryLoading",
+            ))}
+          </TabsContent>
+          <TabsContent value="local">
+            {!registries && catalogMessage(t("managedEngines.registryLoading"))}
+            {registries?.local_status === "error" && catalogMessage(t("managedEngines.localRegistryUnavailable"))}
+            {registries?.local_status === "cached" && catalogMessage(t("managedEngines.localRegistryCached"))}
+            {localRows.map(renderRow)}
+            {registries?.local_status === "ready" && localRows.length === 0 &&
+              catalogMessage(t("managedEngines.registryEmpty"))}
+            {registries?.local_status === "unconfigured" && localFolders.length === 0 &&
+              catalogMessage(t("managedEngines.noLocalRegistries"))}
+            {localFolders.map((source) => renderRegistry(source, true))}
+          </TabsContent>
+        </Tabs>
       </SettingsSection>
-      {manageCommunity && <CommunityEngineRegistries registries={registries?.community ?? null} />}
+      {manageRegistries && (
+        <>
+          <EngineRegistryManager kind="community" registries={registries?.community ?? null} />
+          <EngineRegistryManager kind="local" registries={registries ? localFolders : null} />
+        </>
+      )}
     </>
   );
 }

@@ -141,6 +141,7 @@ def test_duplicate_registry_fields_fail(registry_file, entry):
 def github_registries(monkeypatch, tmp_path):
     official = remote.GithubRegistry(remote.OFFICIAL_REPOSITORY)
     monkeypatch.setattr(remote, "_sources", {official.id: official})
+    monkeypatch.setattr(remote, "_local_sources", {})
     monkeypatch.setattr(remote, "_check", None)
     monkeypatch.setattr(remote, "_checked_at", float("-inf"))
     monkeypatch.setattr(remote, "SERVER_ENGINES", remote.SERVER_ENGINES.copy())
@@ -323,7 +324,7 @@ def test_registry_falls_back_to_last_valid_recipes_and_rejects_bad_edit(
     assert remote.catalog()["community"] == []
 
 
-def test_community_registry_routes_require_owner(monkeypatch, github_registries):
+def test_registry_management_routes_require_owner(monkeypatch, github_registries, tmp_path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -355,6 +356,95 @@ def test_community_registry_routes_require_owner(monkeypatch, github_registries)
     assert client.put(item_url, json = replacement).status_code == 204
     assert client.delete(f"{community_url}/test%3Areplacement").status_code == 204
     assert client.get(catalog_url).json()["registries"]["community"] == []
+
+    folder = tmp_path / "host registry"
+    folder.mkdir()
+    (folder / "engines.yaml").write_text("schema_version: 2\nengines: []\n", encoding = "utf-8")
+    (folder / "logos").mkdir()
+    (folder / "logos" / "mark.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding = "utf-8")
+    local_url = "/api/engines/registries/local"
+    folder_body = {"folder": str(folder)}
+    assert run_as(viewer, client.post, local_url, json = folder_body).status_code == 403
+    assert client.post(local_url, json = folder_body).status_code == 204
+    local = client.get(catalog_url).json()["registries"]["local_folders"][0]
+    assert local["path"] == str(folder.resolve())
+    viewer_local = run_as(viewer, client.get, catalog_url).json()["registries"]["local_folders"][0]
+    assert viewer_local["path"] is None
+    local_item = f"{local_url}/{local['id']}"
+    assert run_as(viewer, client.put, local_item, json = folder_body).status_code == 403
+    assert run_as(viewer, client.delete, local_item).status_code == 403
+    logo_url = f"/api/engines/logo/{local['id']}/mark.svg"
+    logo = client.get(logo_url)
+    assert logo.status_code == 200 and logo.headers["content-type"] == "image/svg+xml"
+    assert client.delete(local_item).status_code == 204
+    assert client.get(logo_url).status_code == 404
+
+
+def test_local_folders_preserve_isolation_and_cache(monkeypatch, entry, github_registries, tmp_path):
+    _, stored = github_registries
+    original, second = tmp_path / "one", tmp_path / "two"
+    text = yaml.safe_dump({"schema_version": 2, "engines": [entry]})
+    for folder in (original, second):
+        folder.mkdir()
+        (folder / "engines.yaml").write_bytes(text.encode())
+        remote.change_local_folder(folder = str(folder))
+    sources = remote.catalog(include_local_paths = True)["local_folders"]
+    assert [source["path"] for source in sources] == [str(original.resolve()), str(second.resolve())]
+    assert stored[remote._LOCAL_SETTING] == {str(folder.resolve()): text for folder in (original, second)}
+    ids = {key for key, engine in remote.SERVER_ENGINES.items() if engine.name == entry["name"]}
+    assert len(ids) == 2
+    assert all(key.startswith("local-") for key in ids)
+
+    with pytest.raises(remote.RegistryConflict, match = "already configured"):
+        remote.change_local_folder(folder = str(original))
+    with pytest.raises(ValueError, match = "absolute path"):
+        remote.change_local_folder(folder = "relative")
+    missing = tmp_path / "missing"
+    with pytest.raises(remote.RegistryUnavailable, match = "Could not read"):
+        remote.change_local_folder(source_id = sources[0]["id"], folder = str(missing))
+
+    (original / "engines.yaml").write_text("bad: yaml", encoding = "utf-8")
+    monkeypatch.setattr(remote, "get_app_setting", lambda name, default: stored.get(name, default))
+    remote._sources.clear()
+    remote._local_sources.clear()
+    for key in ids:
+        remote.SERVER_ENGINES.pop(key)
+    remote.start()
+    for source in tuple(remote._local_sources.values()):
+        remote._load_folder(source)
+    assert [source["status"] for source in remote.catalog()["local_folders"]] == ["cached", "ready"]
+    assert ids <= remote.SERVER_ENGINES.keys()
+
+
+def test_local_folder_change_protects_installs_and_restores_official(
+    monkeypatch, entry, github_registries, tmp_path,
+):
+    official, stored = github_registries
+    text = yaml.safe_dump({"schema_version": 2, "engines": [{**entry, "id": "vllm"}]})
+    monkeypatch.setattr(remote, "_download", lambda _: text)
+    remote._load(official)
+    first, replacement = tmp_path / "first", tmp_path / "replacement"
+    for folder in (first, replacement):
+        folder.mkdir()
+        (folder / "engines.yaml").write_text(text, encoding = "utf-8")
+    remote.change_local_folder(folder = str(first))
+    local_id = next(iter(remote._local_sources))
+    assert remote.SERVER_ENGINES["vllm"].registry_source.id == local_id
+    assert remote.catalog()["official"]["engine_ids"] == ["vllm"]
+    monkeypatch.setattr(engine_install, "installed", lambda _: {"version": "2026-preview"})
+    with pytest.raises(remote.RegistryConflict, match = "Remove the installed engines"):
+        remote.change_local_folder(source_id = local_id, folder = str(replacement))
+    with pytest.raises(remote.RegistryConflict, match = "Remove the installed engines"):
+        remote.change_local_folder(source_id = local_id)
+    assert remote.SERVER_ENGINES["vllm"].registry_source.id == local_id
+    monkeypatch.setattr(engine_install, "installed", lambda _: None)
+    remote.change_local_folder(source_id = local_id, folder = str(replacement))
+    new_id = next(iter(remote._local_sources))
+    assert new_id != local_id
+    assert remote.SERVER_ENGINES["vllm"].registry_source.id == new_id
+    remote.change_local_folder(source_id = new_id)
+    assert remote.SERVER_ENGINES["vllm"].registry_source.id == official.id
+    assert stored[remote._LOCAL_SETTING] == {}
 
 
 @pytest.mark.parametrize("url", [

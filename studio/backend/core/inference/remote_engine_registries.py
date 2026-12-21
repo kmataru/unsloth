@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""GitHub-backed inference registries and their installation-wide settings."""
+"""Inference registry catalogs and installation-wide source settings."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import logging
+import os
 import re
 import threading
 import time
@@ -20,13 +21,15 @@ from storage.studio_db import get_app_setting, upsert_app_settings
 from utils.account_context import OWNER, run_as
 
 from . import engine_install, engine_registry
-from .engine_registry import RegistryContents
+from .engine_registry import LocalRegistrySource, RegistryContents
 from .engine_registry_recipes import RecipeEngine
 from .engine_specs import REGISTRY_ENGINE_IDS, SERVER_ENGINES, EngineRegistrySource, ServerEngine
 
 OFFICIAL_REPOSITORY = "kmataru/unsloth-registry"
 _SETTING = "inference_engine_registries"
+_LOCAL_SETTING = "inference_engine_local_registries"
 _MAX_COMMUNITY_REGISTRIES = 16
+_MAX_LOCAL_REGISTRIES = 16
 _CHECK_INTERVAL = 24 * 60 * 60
 _REPOSITORY_URL = re.compile(
     r"https://github\.com/([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]{1,100})/?",
@@ -35,6 +38,7 @@ _REPOSITORY_URL = re.compile(
 _LOG = logging.getLogger(__name__)
 registry_lock = threading.RLock()
 _sources: dict[str, "GithubRegistry"] = {}
+_local_sources: dict[str, "LocalFolderRegistry"] = {}
 _check: Future[None] | None = None
 _checked_at = float("-inf")
 
@@ -72,6 +76,21 @@ class GithubRegistry:
             "id": self.id, "name": self.repository, "url": self.url, "status": self.status,
             "builtins": self.builtins,
             "engine_ids": list(self.engine_ids),
+        }
+
+
+@dataclass(frozen = True)
+class LocalFolderRegistry:
+    source: LocalRegistrySource
+    status: str = "loading"
+    text: str | None = None
+    builtins: dict[str, str | None] = field(default_factory = dict)
+
+    def describe(self, include_path: bool) -> dict:
+        info = self.source.info
+        return {
+            "id": info.id, "name": info.name, "status": self.status, "builtins": self.builtins,
+            "path": str(self.source.path.parent) if include_path else None,
         }
 
 
@@ -143,19 +162,24 @@ def _source_id(engine: ServerEngine | None) -> str | None:
     return engine.registry_source.id if engine is not None and engine.registry_source is not None else None
 
 
-def _replace_recipes(source_id: str, engines: dict[str, ServerEngine]) -> None:
-    """Apply validated metadata under registry_lock, preserving installed recipes."""
+def _prepare_replacement(
+    source_id: str, engines: dict[str, ServerEngine], *, replace_source: str | None = None,
+):
+    """Validate IDs and save any active recipe before its metadata is replaced."""
     # A configured local recipe takes precedence over the official recipe for the
     # same former built-in ID. Both refer to the same installation directory.
     if source_id == "official":
         engines = {
             key: engine for key, engine in engines.items()
-            if not (key in REGISTRY_ENGINE_IDS and _source_id(SERVER_ENGINES.get(key)) == "local")
+            if not (
+                key in REGISTRY_ENGINE_IDS and (current := SERVER_ENGINES.get(key))
+                and current.registry_source and current.registry_source.is_local
+            )
         }
     existing = {
         key: engine for key, engine in SERVER_ENGINES.copy().items()
-        if _source_id(engine) == source_id or (
-            source_id == "local" and key in REGISTRY_ENGINE_IDS and key in engines
+        if _source_id(engine) == source_id or (replace_source is not None and _source_id(engine) == replace_source) or (
+            key in REGISTRY_ENGINE_IDS and key in engines and engines[key].registry_source.is_local
             and _source_id(engine) == "official"
         )
     }
@@ -175,6 +199,12 @@ def _replace_recipes(source_id: str, engines: dict[str, ServerEngine]) -> None:
                 if info and info.get("profile_digest") == prior.digest():
                     prior.remember_recipe(Path(info["path"]))
 
+    return existing, engines
+
+
+def _replace_recipes(source_id: str, engines: dict[str, ServerEngine]) -> None:
+    """Apply validated metadata under registry_lock, preserving installed recipes."""
+    existing, engines = _prepare_replacement(source_id, engines)
     for key in existing.keys() - engines.keys():
         # An upstream removal must not strand an install or interrupt its job.
         try:
@@ -265,6 +295,71 @@ def _load_local() -> None:
             )
 
 
+def _folder_source(folder: Path) -> LocalRegistrySource:
+    key = hashlib.sha256(os.path.normcase(str(folder)).encode()).hexdigest()[:32]
+    return LocalRegistrySource(folder / "engines.yaml", f"local-folder-{key}")
+
+
+def _parse_folder(source: LocalRegistrySource, text: str) -> RegistryContents:
+    try:
+        contents = engine_registry.parse_registry(text, source.info, {"auto", "default", "maya"})
+    except (ValueError, yaml.YAMLError, RecursionError) as exc:
+        raise RegistryUnavailable("The folder's engines.yaml does not match Studio's registry schema.") from exc
+    engines = {}
+    for recipe, engine in contents.engines.items():
+        if recipe not in REGISTRY_ENGINE_IDS:
+            key = hashlib.sha256(f"{source.id}/{recipe}".encode()).hexdigest()[:32]
+            engine.id = f"local-{key}-{recipe[:20]}"
+        engines[engine.id] = engine
+    return RegistryContents(engines, contents.builtins)
+
+
+def _persist_folders(sources: dict[str, LocalFolderRegistry]) -> None:
+    run_as(
+        OWNER, upsert_app_settings,
+        {_LOCAL_SETTING: {str(entry.source.path.parent): entry.text for entry in sources.values()}},
+        read_back = False,
+    )
+
+
+def _load_folder(entry: LocalFolderRegistry) -> None:
+    source = entry.source
+    try:
+        text = source.read()
+        contents = _parse_folder(source, text)
+    except (OSError, ValueError) as exc:
+        _LOG.info("Could not read local engine registry %s: %s", source.path, exc)
+        contents = None
+
+    with registry_lock:
+        if _local_sources.get(source.id) is not entry:
+            return
+        last_good = entry
+        if entry.status == "loading" and entry.text is not None:
+            try:
+                cached = _parse_folder(source, entry.text)
+                _replace_recipes(source.id, cached.engines)
+                last_good = replace(entry, status = "cached", builtins = cached.builtins)
+            except (OSError, RuntimeError, RegistryUnavailable) as exc:
+                _LOG.info("Could not restore local registry %s: %s", source.path, exc)
+        if contents is not None:
+            try:
+                _replace_recipes(source.id, contents.engines)
+            except (OSError, RuntimeError, RegistryUnavailable) as exc:
+                _LOG.info("Could not refresh local registry %s: %s", source.path, exc)
+            else:
+                _local_sources[source.id] = LocalFolderRegistry(source, "ready", text, contents.builtins)
+                if text != entry.text:
+                    try:
+                        _persist_folders(_local_sources)
+                    except Exception:
+                        _LOG.warning("Could not cache local registry %s", source.path, exc_info = True)
+                return
+        _local_sources[source.id] = replace(
+            last_good, status = "cached" if last_good.status in ("ready", "cached") else "error",
+        )
+
+
 def _load_all(sources: tuple[GithubRegistry, ...], job: Future[None]) -> None:
     global _check, _checked_at
     error = None
@@ -272,6 +367,10 @@ def _load_all(sources: tuple[GithubRegistry, ...], job: Future[None]) -> None:
         with ThreadPoolExecutor(max_workers = 4) as executor:
             remote_checks = executor.map(_load, sources)
             _load_local()
+            with registry_lock:
+                local_entries = tuple(_local_sources.values())
+            for entry in local_entries:
+                _load_folder(entry)
             for _ in remote_checks:
                 pass
     except Exception as exc:
@@ -304,6 +403,13 @@ def start() -> None:
         for repository, text in repositories.items():
             source = GithubRegistry(repository, text = text if isinstance(text, str) else None)
             _sources[source.id] = source
+        folders = run_as(OWNER, get_app_setting, _LOCAL_SETTING, {})
+        if isinstance(folders, dict):
+            for folder, text in list(folders.items())[:_MAX_LOCAL_REGISTRIES]:
+                source = _folder_source(Path(folder))
+                _local_sources[source.id] = LocalFolderRegistry(
+                    source, text = text if isinstance(text, str) else None,
+                )
 
 
 def refresh(*, force: bool = False) -> None:
@@ -322,15 +428,94 @@ def refresh(*, force: bool = False) -> None:
         job.result()
 
 
-def catalog() -> dict:
+def catalog(*, include_local_paths: bool = False) -> dict:
     start()
     with registry_lock:
         return {
             "local_status": engine_registry.local_registry_status,
             "local_builtins": engine_registry.local_registry_builtins,
+            "local_folders": [entry.describe(include_local_paths) for entry in _local_sources.values()],
             "official": _sources["official"].describe(),
             "community": [source.describe() for source in _sources.values() if not source.official],
         }
+
+
+def local_folder_source(source_id: str) -> LocalRegistrySource | None:
+    start()
+    with registry_lock:
+        entry = _local_sources.get(source_id)
+        return entry.source if entry is not None else None
+
+
+def change_local_folder(*, source_id: str | None = None, folder: str | None = None) -> None:
+    """Validate a host folder and update its catalog without removing installations."""
+    start()
+    next_entry = None
+    contents = RegistryContents()
+    if folder is not None:
+        directory = Path(folder.strip()).expanduser()
+        if not directory.is_absolute():
+            raise ValueError("Enter an absolute path to a folder on the Studio host.")
+        try:
+            source = _folder_source(directory.resolve())
+            text = source.read()
+        except (OSError, UnicodeError) as exc:
+            raise RegistryUnavailable("Could not read engines.yaml in that host folder.") from exc
+        contents = _parse_folder(source, text)
+        next_entry = LocalFolderRegistry(source, "ready", text, contents.builtins)
+
+    with registry_lock, ExitStack() as leases:
+        old_entry = _local_sources.get(source_id)
+        if source_id is not None and old_entry is None:
+            raise KeyError(source_id)
+        if next_entry is not None:
+            next_id = next_entry.source.id
+            if next_id == source_id:
+                return
+            configured = engine_registry.configured_local_source()
+            if next_id in _local_sources or (
+                configured is not None and configured.path.expanduser().resolve() == next_entry.source.path
+            ):
+                raise RegistryConflict("This local registry folder is already configured.")
+            if source_id is None and len(_local_sources) >= _MAX_LOCAL_REGISTRIES:
+                raise RegistryConflict("The local registry list is full.")
+
+        old_ids = [
+            key for key, engine in SERVER_ENGINES.items() if _source_id(engine) == source_id
+        ] if old_entry else []
+        for key in old_ids:
+            try:
+                leases.enter_context(engine_install.engine_lease(key, exclusive = True, wait = 0))
+            except RuntimeError as exc:
+                raise RegistryConflict("Stop running engines and wait for installations from this registry to finish.") from exc
+            if engine_install.installed(key):
+                raise RegistryConflict("Remove the installed engines from this registry before changing its folder.")
+
+        if next_entry is not None:
+            _prepare_replacement(next_entry.source.id, contents.engines, replace_source = source_id)
+
+        # A removed Local override can reveal the already downloaded Official recipe immediately.
+        official = _sources["official"]
+        restore = {}
+        if official.text and REGISTRY_ENGINE_IDS.intersection(old_ids):
+            try:
+                official_recipes = _parse(official, official.text).engines
+                restore = {key: official_recipes[key] for key in old_ids if key in official_recipes}
+            except RegistryUnavailable:
+                pass
+
+        proposed = dict(_local_sources)
+        if old_entry is not None:
+            del proposed[source_id]
+        if next_entry is not None:
+            proposed[next_entry.source.id] = next_entry
+        _persist_folders(proposed)
+        for key in old_ids:
+            del SERVER_ENGINES[key]
+            engine_install.ENGINE_NAMES.pop(key, None)
+        _local_sources.clear()
+        _local_sources.update(proposed)
+        _publish({**restore, **contents.engines})
 
 
 def change_community(*, source_id: str | None = None, url: str | None = None) -> None:

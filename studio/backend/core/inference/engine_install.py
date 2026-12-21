@@ -1340,8 +1340,9 @@ def _logo_url(logo: str | None, source) -> str | None:
     if not logo or source is None:
         return None
     from urllib.parse import quote
-    if getattr(source, "id", "") == "local":
-        return f"/api/engines/logo/{quote(logo)}"
+    if source.is_local:
+        prefix = "" if source.id == "local" else f"{source.id}/"
+        return f"/api/engines/logo/{prefix}{quote(logo)}"
     repo = (getattr(source, "name", "") or "").strip()
     if "/" in repo and not repo.lower().startswith("local"):
         return f"https://raw.githubusercontent.com/{repo}/HEAD/logos/{quote(logo)}"

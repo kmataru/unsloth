@@ -119,9 +119,9 @@ export function EngineVersionsSection({
     if (registry.status === "rejected") {
       setRegistryCheckFailed(true);
     } else {
-      const { local_status, official, community } = registry.value.registries;
+      const { local_status, local_folders = [], official, community } = registry.value.registries;
       setRegistryCheckFailed(
-        [local_status, official.status, ...community.map(({ status }) => status)]
+        [local_status, official.status, ...[...community, ...local_folders].map(({ status }) => status)]
           .some((status) => status === "error" || status === "cached"),
       );
     }

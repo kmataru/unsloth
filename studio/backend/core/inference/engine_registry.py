@@ -35,7 +35,13 @@ class RegistrySource(Protocol):
 @dataclass(frozen = True)
 class LocalRegistrySource:
     path: Path
-    info = EngineRegistrySource(id = "local", name = "Local registry")
+    id: str = "local"
+
+    @property
+    def info(self) -> EngineRegistrySource:
+        directory = self.path.expanduser().parent
+        name = "Local registry" if self.id == "local" else directory.name or str(directory.anchor)
+        return EngineRegistrySource(self.id, name, directory)
 
     def read(self) -> str:
         with self.path.expanduser().open("rb") as source:
@@ -281,7 +287,7 @@ def parse_registry(
     engines: dict[str, ServerEngine] = {}
     for entry in registry.engines:
         # Older cached official catalogs and local copies can still supply these recipes.
-        if info.id in ("official", "local") and entry.id in _PREVIOUS_OFFICIAL_IDS:
+        if (info.id == "official" or info.is_local) and entry.id in _PREVIOUS_OFFICIAL_IDS:
             entry = entry.model_copy(update = {"id": _PREVIOUS_OFFICIAL_IDS[entry.id]})
         if entry.id in reserved_ids or entry.id in engines:
             raise ValueError(f"Duplicate or reserved inference engine ID: {entry.id}.")

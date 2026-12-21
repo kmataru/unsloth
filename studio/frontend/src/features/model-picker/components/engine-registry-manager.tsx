@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-import { useId, useState } from "react";
+import { Suspense, lazy, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -23,28 +23,42 @@ import { useT } from "@/i18n";
 
 import {
   changeCommunityRegistry,
+  changeLocalRegistry,
   type GitHubEngineRegistry,
+  type LocalEngineRegistry,
 } from "../api/engines";
+
+const FolderBrowser = lazy(() =>
+  import("./model-selector/folder-browser").then(({ FolderBrowser }) => ({ default: FolderBrowser })),
+);
+
+type Registry = GitHubEngineRegistry | LocalEngineRegistry;
 
 type RegistryEdit =
   | { action: "add" }
-  | { action: "update" | "remove"; registry: GitHubEngineRegistry };
+  | { action: "update" | "remove"; registry: Registry };
 
-export function CommunityEngineRegistries({
+export function EngineRegistryManager({
+  kind,
   registries,
 }: {
-  registries: GitHubEngineRegistry[] | null;
+  kind: "community" | "local";
+  registries: Registry[] | null;
 }) {
   const t = useT();
   const isOwner = useIsAccountOwner();
   const inputId = useId();
   const [edit, setEdit] = useState<RegistryEdit | null>(null);
-  const [url, setUrl] = useState("");
+  const local = kind === "local";
+  const [location, setLocation] = useState("");
+  const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
   function openEditor(next: RegistryEdit) {
-    setUrl(next.action === "add" ? "" : next.registry.url);
+    setLocation(
+      next.action === "add" ? "" : "url" in next.registry ? next.registry.url : next.registry.path ?? "",
+    );
     setError("");
     setEdit(next);
   }
@@ -54,16 +68,16 @@ export function CommunityEngineRegistries({
     setError("");
     setSaving(true);
     try {
-      await changeCommunityRegistry(
+      await (local ? changeLocalRegistry : changeCommunityRegistry)(
         edit.action === "add" ? null : edit.registry.id,
-        edit.action === "remove" ? null : url.trim(),
+        edit.action === "remove" ? null : location.trim(),
       );
       setEdit(null);
     } catch (failure) {
       setError(
         failure instanceof Error
           ? failure.message
-          : t("managedEngines.registrySaveFailed"),
+          : t(local ? "managedEngines.localRegistrySaveFailed" : "managedEngines.registrySaveFailed"),
       );
     } finally {
       setSaving(false);
@@ -78,14 +92,14 @@ export function CommunityEngineRegistries({
         : t("managedEngines.addRegistry");
 
   return (
-    <SettingsSection title={t("managedEngines.communityRegistries")}>
+    <SettingsSection title={t(local ? "managedEngines.localRegistries" : "managedEngines.communityRegistries")}>
       <SettingsCard>
         <SettingsCardRow
-          label={t("managedEngines.githubRepositories")}
+          label={t(local ? "managedEngines.localRegistryFolders" : "managedEngines.githubRepositories")}
           description={
             registries?.length === 0
-              ? t("managedEngines.noCommunityRegistries")
-              : t("managedEngines.registryManifestHelp")
+              ? t(local ? "managedEngines.noLocalRegistries" : "managedEngines.noCommunityRegistries")
+              : t(local ? "managedEngines.localRegistryManifestHelp" : "managedEngines.registryManifestHelp")
           }
         >
           {isOwner && (
@@ -105,21 +119,25 @@ export function CommunityEngineRegistries({
             label={registry.name}
             description={
               <>
-                <a
-                  className="break-all font-mono hover:underline"
-                  href={registry.url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {registry.url}
-                </a>
+                {"url" in registry ? (
+                  <a
+                    className="break-all font-mono hover:underline"
+                    href={registry.url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {registry.url}
+                  </a>
+                ) : registry.path ? (
+                  <span className="break-all font-mono">{registry.path}</span>
+                ) : null}
                 {(registry.status === "error" ||
                   registry.status === "cached") && (
                   <p>
                     {t(
                       registry.status === "error"
-                        ? "managedEngines.registryUnavailable"
-                        : "managedEngines.registryCached",
+                        ? (local ? "managedEngines.localRegistryUnavailable" : "managedEngines.registryUnavailable")
+                        : (local ? "managedEngines.localRegistryCached" : "managedEngines.registryCached"),
                     )}
                   </p>
                 )}
@@ -161,10 +179,10 @@ export function CommunityEngineRegistries({
               <DialogTitle>{editingTitle}</DialogTitle>
               <DialogDescription>
                 {edit?.action === "remove"
-                  ? t("managedEngines.removeRegistryConfirm", {
+                  ? t(local ? "managedEngines.removeLocalRegistryConfirm" : "managedEngines.removeRegistryConfirm", {
                       repository: edit.registry.name,
                     })
-                  : t("managedEngines.registryTrust")}
+                  : t(local ? "managedEngines.localRegistryTrust" : "managedEngines.registryTrust")}
               </DialogDescription>
             </DialogHeader>
             <form
@@ -177,18 +195,25 @@ export function CommunityEngineRegistries({
               {edit?.action !== "remove" && (
                 <div className="space-y-1.5">
                   <label htmlFor={inputId}>
-                    {t("managedEngines.registryUrl")}
+                    {t(local ? "managedEngines.localRegistryFolder" : "managedEngines.registryUrl")}
                   </label>
-                  <Input
-                    id={inputId}
-                    type="url"
-                    required
-                    maxLength={256}
-                    value={url}
-                    onChange={(event) => setUrl(event.target.value)}
-                    disabled={saving}
-                    placeholder="https://github.com/owner/repo"
-                  />
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={inputId}
+                      type={local ? "text" : "url"}
+                      required
+                      maxLength={local ? 4096 : 256}
+                      value={location}
+                      onChange={(event) => setLocation(event.target.value)}
+                      disabled={saving}
+                      placeholder={local ? undefined : "https://github.com/owner/repo"}
+                    />
+                    {local && (
+                      <Button type="button" variant="outline" disabled={saving} onClick={() => setBrowsing(true)}>
+                        {t("managedEngines.browseRegistryFolder")}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
               {error && (
@@ -218,6 +243,18 @@ export function CommunityEngineRegistries({
             </form>
           </DialogContent>
         </Dialog>
+      )}
+      {isOwner && local && browsing && (
+        <Suspense fallback={null}>
+          <FolderBrowser
+            open={browsing}
+            onOpenChange={setBrowsing}
+            onSelect={setLocation}
+            initialPath={location || undefined}
+            title={t("managedEngines.localRegistryFolder")}
+            showModelHints={false}
+          />
+        </Suspense>
       )}
     </SettingsSection>
   );

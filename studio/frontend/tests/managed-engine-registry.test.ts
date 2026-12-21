@@ -145,6 +145,25 @@ test("Official lists an installed engine whose active recipe comes from Local", 
   ]);
 });
 
+test("registered host folders have their own Local engine groups", () => {
+  const first = { id: "local-folder-first", name: "First registry", status: "ready" as const };
+  const second = { id: "local-folder-second", name: "Second registry", status: "ready" as const };
+  const rows = [
+    row({ engine: "local-first-example", registry_source: first }),
+    row({ engine: "local-second-example", registry_source: second }),
+  ];
+  const { registries } = groupEnginesByRegistry(rows, {
+    local_status: "unconfigured",
+    local_folders: [first, second],
+    official: { id: "official", name: "Official", url: "https://github.com/org/repo", status: "ready" },
+    community: [],
+  });
+  assert.deepEqual(registries.map(({ source, engines }) => [source.id, engines[0].engine]), [
+    [first.id, rows[0].engine],
+    [second.id, rows[1].engine],
+  ]);
+});
+
 test("registry settings load local logos with authentication and retry on catalog refresh", () => {
   const settings = readSrc("features/model-picker/components/inference-engines.tsx");
   const logo = readSrc("features/model-picker/components/registry-engine-logo.tsx");

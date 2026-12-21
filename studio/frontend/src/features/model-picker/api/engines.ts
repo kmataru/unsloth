@@ -27,9 +27,18 @@ export interface GitHubEngineRegistry {
   engine_ids?: string[];
 }
 
+export interface LocalEngineRegistry {
+  id: string;
+  name: string;
+  status: GitHubEngineRegistry["status"];
+  path?: string | null;
+  builtins?: BuiltinEngineReferences;
+}
+
 export interface EngineRegistries {
   local_status: "unconfigured" | "ready" | "cached" | "error";
   local_builtins?: BuiltinEngineReferences;
+  local_folders?: LocalEngineRegistry[];
   official: GitHubEngineRegistry;
   community: GitHubEngineRegistry[];
 }
@@ -106,6 +115,7 @@ export function groupEnginesByRegistry(
     const enginesById = new Map(engines.map((engine) => [engine.engine, engine]));
     const sources = [
       { id: "local", name: "Local registry", builtins: catalog.local_builtins, engine_ids: [] },
+      ...(catalog.local_folders ?? []).map((source) => ({ ...source, engine_ids: [] })),
       catalog.official,
       ...catalog.community,
     ];
@@ -234,17 +244,32 @@ export async function changeCommunityRegistry(
   id: string | null,
   url: string | null,
 ): Promise<void> {
+  await changeRegistrySource("community", id, url);
+}
+
+export async function changeLocalRegistry(
+  id: string | null,
+  folder: string | null,
+): Promise<void> {
+  await changeRegistrySource("local", id, folder);
+}
+
+async function changeRegistrySource(
+  kind: "community" | "local",
+  id: string | null,
+  value: string | null,
+): Promise<void> {
   const path = id === null ? "" : `/${encodeURIComponent(id)}`;
-  const response = await authFetch(`/api/engines/registries/community${path}`, {
-    method: url === null ? "DELETE" : id === null ? "POST" : "PUT",
-    ...(url === null ? {} : {
+  const response = await authFetch(`/api/engines/registries/${kind}${path}`, {
+    method: value === null ? "DELETE" : id === null ? "POST" : "PUT",
+    ...(value === null ? {} : {
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(kind === "local" ? { folder: value } : { url: value }),
     }),
   });
   if (!response.ok) {
     throw new Error(
-      await readFastApiError(response, "Could not change the community registry"),
+      await readFastApiError(response, `Could not change the ${kind} registry`),
     );
   }
   window.dispatchEvent(new Event("studio-engines-changed"));
