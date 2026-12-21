@@ -508,14 +508,16 @@ export function InferenceEnginesSection({
               <TabsTrigger
                 key={id}
                 value={id}
-                className="h-9 shrink-0 flex-none gap-1.5 px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
+                className="h-9 shrink-0 flex-none px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
                 indicatorClassName={cn(
                   RAISED_SURFACE,
                   "rounded-full dark:bg-accent",
                 )}
               >
-                <HugeiconsIcon icon={icon} className="size-4" aria-hidden="true" />
-                {label}
+                <span className="inline-flex items-center gap-2">
+                  <HugeiconsIcon icon={icon} className="size-4" aria-hidden="true" />
+                  {label}
+                </span>
               </TabsTrigger>
             ))}
           </TabsList>
