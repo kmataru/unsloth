@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { IconTabNav } from "@/components/icon-tab-nav";
 import { useIsAccountOwner } from "@/features/auth";
 import { type TranslationKey, useT } from "@/i18n";
-// Not through the barrel: it pulls in chat, which every barrel importer would then load.
-import { RAISED_SURFACE } from "@/features/library/surface";
 import {
   AiSpeechIcon,
   MessageCircleIcon,
   TestTubeOutlineIcon,
 } from "@/lib/hugeicons-derived";
-import { cn } from "@/lib/utils";
 import {
   BotIcon,
   ImageIcon,
   TaskDone01Icon,
 } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
+import type { IconSvgElement } from "@hugeicons/react";
 import {
   type ReactElement,
   type ReactNode,
@@ -102,35 +100,20 @@ export function ApiExampleTabNav({
   const t = useT();
   const kinds = useApiExampleKinds();
   return (
-    <nav aria-label="Example" className={cn("flex flex-wrap gap-1", className)}>
-      {kinds.map((entry) => (
-        <button
-          key={entry.id}
-          type="button"
-          aria-current={entry.id === kind ? "page" : undefined}
-          data-settings-label={
-            entry.searchLabel ? t(entry.searchLabel) : undefined
-          }
-          onClick={() =>
-            entry.id === "agents"
-              ? useSettingsDialogStore.getState().openDialog("agents")
-              : onChange(entry.id)
-          }
-          className={cn(
-            "flex h-9 shrink-0 items-center gap-2 rounded-full px-3.5 font-heading text-ui-15 text-foreground/80 transition-colors hover:text-foreground",
-            entry.id === kind &&
-              cn(RAISED_SURFACE, "font-medium text-foreground dark:bg-accent"),
-          )}
-        >
-          <HugeiconsIcon
-            icon={entry.icon}
-            strokeWidth={1.75}
-            className="size-4 shrink-0"
-          />
-          {entry.label}
-        </button>
-      ))}
-    </nav>
+    <IconTabNav
+      tabs={kinds.map(({ searchLabel, ...tab }) => ({
+        ...tab,
+        settingsLabel: searchLabel ? t(searchLabel) : undefined,
+      }))}
+      active={kind}
+      onChange={(id) =>
+        id === "agents"
+          ? useSettingsDialogStore.getState().openDialog("agents")
+          : onChange(id)
+      }
+      ariaLabel="Example"
+      className={className}
+    />
   );
 }
 

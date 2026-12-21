@@ -164,6 +164,13 @@ test("registered host folders have their own Local engine groups", () => {
   ]);
 });
 
+test("More engines reuses the Quickstart navigation in registry order", () => {
+  const settings = readSrc("features/model-picker/components/inference-engines.tsx");
+  assert.match(settings, /<IconTabNav/);
+  assert.match(settings, /id: "official"[\s\S]*id: "community"[\s\S]*id: "local"/);
+  assert.match(settings, /active=\{registryTab\}\s+onChange=\{setRegistryTab\}/);
+});
+
 test("registry settings load local logos with authentication and retry on catalog refresh", () => {
   const settings = readSrc("features/model-picker/components/inference-engines.tsx");
   const logo = readSrc("features/model-picker/components/registry-engine-logo.tsx");
