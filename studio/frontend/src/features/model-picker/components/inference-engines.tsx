@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-import { InformationCircleIcon } from "@hugeicons/core-free-icons";
+import { CheckmarkBadge01Icon, InformationCircleIcon, UserGroupIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,6 +30,7 @@ import {
 } from "@/hooks/use-gpu-info";
 import { useSystemInfo } from "@/hooks/use-system";
 import { formatGiB } from "@/lib/memory/format";
+import { Folder01Icon } from "@/lib/folder-icons";
 import { useTimeFormat, withTimeFormat } from "@/lib/time-format";
 import { cn } from "@/lib/utils";
 import { type Ref, useEffect, useRef, useState } from "react";
@@ -477,38 +478,34 @@ export function InferenceEnginesSection({
   const localRows = enginesIn("local");
   return (
     <>
-      {builtIn.length > 0 && (
-        <SettingsSection ref={ref} title={t("managedEngines.title")}>
-          {error && <p role="alert">{error}</p>}
-          {builtIn.map(renderRow)}
-        </SettingsSection>
-      )}
       <SettingsSection
-        ref={builtIn.length === 0 ? ref : undefined}
-        title={t("managedEngines.registryTitle")}
+        ref={ref}
+        title={t("managedEngines.title")}
         description={t("managedEngines.description")}
       >
-        {builtIn.length === 0 && error && <p role="alert">{error}</p>}
-          <Tabs defaultValue="local">
+        {error && <p role="alert">{error}</p>}
+        {builtIn.map(renderRow)}
+          <Tabs defaultValue="official">
             <TabsList
               unstyled
-              aria-label={t("managedEngines.registryTitle")}
+              aria-label={t("managedEngines.title")}
               className="flex flex-wrap justify-start gap-1"
             >
               {([
-                ["local", t("managedEngines.localRegistry")],
-                ["official", t("managedEngines.officialRegistry")],
-                ["community", t("managedEngines.communityRegistry")],
-              ] as const).map(([id, label]) => (
+                ["official", t("managedEngines.officialRegistry"), CheckmarkBadge01Icon],
+                ["community", t("managedEngines.communityRegistry"), UserGroupIcon],
+                ["local", t("managedEngines.localRegistry"), Folder01Icon],
+              ] as const).map(([id, label, icon]) => (
                 <TabsTrigger
                   key={id}
                   value={id}
-                  className="h-9 shrink-0 flex-none px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
+                  className="h-9 shrink-0 flex-none gap-1.5 px-3.5 py-0 font-heading text-ui-15 font-normal text-foreground/80 data-active:font-medium"
                   indicatorClassName={cn(
                     RAISED_SURFACE,
                     "rounded-full dark:bg-accent",
                   )}
                 >
+                  <HugeiconsIcon icon={icon} className="size-4" aria-hidden="true" />
                   {label}
                 </TabsTrigger>
               ))}

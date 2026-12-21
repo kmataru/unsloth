@@ -729,7 +729,7 @@ export const en = {
     localRegistryUnconfigured: "Set UNSLOTH_ENGINE_REGISTRY to a local engines.yaml file to use this tab.",
     localRegistryUnavailable: "Could not read the configured local registry.",
     localRegistryCached: "Could not refresh the local registry. Showing the last valid recipes.",
-    registryCheckFailed: "Some registries could not be checked. See Registry engines for details.",
+    registryCheckFailed: "Some registries could not be checked. See More engines for details.",
     engineUpdateAvailable: "Update available",
     registryUrl: "GitHub repository URL",
     addRegistry: "Add registry",
