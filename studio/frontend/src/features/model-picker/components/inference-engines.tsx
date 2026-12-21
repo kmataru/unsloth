@@ -471,15 +471,18 @@ export function InferenceEnginesSection({
   const localRows = enginesIn("local");
   return (
     <>
+      {builtIn.length > 0 && (
+        <SettingsSection ref={ref} title={t("managedEngines.title")}>
+          {error && <p role="alert">{error}</p>}
+          {builtIn.map(renderRow)}
+        </SettingsSection>
+      )}
       <SettingsSection
-        ref={ref}
-        title={t("managedEngines.title")}
+        ref={builtIn.length === 0 ? ref : undefined}
+        title={t("managedEngines.registryTitle")}
         description={t("managedEngines.description")}
       >
-        {error && <p role="alert">{error}</p>}
-        {builtIn.map(renderRow)}
-      </SettingsSection>
-      <SettingsSection title={t("managedEngines.registryTitle")}>
+        {builtIn.length === 0 && error && <p role="alert">{error}</p>}
           <Tabs defaultValue="local">
             <TabsList
               unstyled
