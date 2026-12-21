@@ -54,6 +54,7 @@ import {
 } from "../api/engines";
 import { useEngines } from "../hooks/use-engines";
 import { CommunityEngineRegistries } from "./community-engine-registries";
+import { RegistryEngineLogo } from "./registry-engine-logo";
 
 const nameOf = (engine: EngineStatus) =>
   engineDisplayName(engine.engine, [engine]);
@@ -431,7 +432,7 @@ export function InferenceEnginesSection({
       label={nameOf(engine)}
       icon={
         engine.logo_url ? (
-          <img src={engine.logo_url} alt="" className="h-6 w-6 object-contain" />
+          <RegistryEngineLogo logo={engine.logo_url} className="h-6 w-6" />
         ) : undefined
       }
       badge={<EngineStageBadge engine={engine.engine} label={engine.badge} />}

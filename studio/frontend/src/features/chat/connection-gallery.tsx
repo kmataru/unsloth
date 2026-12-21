@@ -2,8 +2,8 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { Input } from "@/components/ui/input";
-import { authFetch } from "@/features/auth";
 import type { EngineStatus } from "@/features/model-picker/api/engines";
+import { RegistryEngineLogo } from "@/features/model-picker/components/registry-engine-logo";
 import { engineDisplayName } from "@/lib/managed-engine";
 import { Tick02Icon } from "@/lib/tick-icon";
 import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
@@ -15,7 +15,7 @@ import {
 import { cn } from "@/lib/utils";
 import { PlusSignIcon, Search01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { SettingsSection } from "@/features/settings/components/settings-section";
 import { ApiProviderLogo } from "./api-provider-logo";
 import type { ProviderRegistryEntry } from "./api/providers-api";
@@ -154,45 +154,19 @@ export function ConnectionGalleryLogo({
   item: ConnectionGalleryItem;
   className: string;
 }) {
-  const logo = item.engine?.logo_url;
-  const localLogo = logo?.startsWith("/api/engines/logo/") ? logo : undefined;
-  const [loaded, setLoaded] = useState<{ path: string; url: string }>();
-  const [failedSrc, setFailedSrc] = useState<string>();
-  useEffect(() => {
-    if (!localLogo) return;
-    const request = new AbortController();
-    let url: string | undefined;
-    void authFetch(localLogo, { signal: request.signal })
-      .then((response) => response.ok ? response.blob() : null)
-      .then((blob) => {
-        if (!blob || request.signal.aborted) return;
-        url = URL.createObjectURL(blob);
-        setLoaded({ path: localLogo, url });
-      })
-      .catch(() => {});
-    return () => {
-      request.abort();
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [localLogo]);
-
-  const src = localLogo
-    ? (loaded?.path === localLogo ? loaded.url : undefined)
-    : logo;
-  return src && src !== failedSrc ? (
-    <img
-      src={src}
-      alt=""
-      title={item.name}
-      className={cn(className, "object-contain")}
-      onError={() => setFailedSrc(src)}
-    />
-  ) : (
-    <ApiProviderLogo
-      providerType={item.providerType}
+  return (
+    <RegistryEngineLogo
+      logo={item.engine?.logo_url}
+      name={item.name}
       className={className}
-      title={item.name}
-      name={item.providerType === LEGACY_CUSTOM_PROVIDER_TYPE ? undefined : item.name}
+      fallback={
+        <ApiProviderLogo
+          providerType={item.providerType}
+          className={className}
+          title={item.name}
+          name={item.providerType === LEGACY_CUSTOM_PROVIDER_TYPE ? undefined : item.name}
+        />
+      }
     />
   );
 }

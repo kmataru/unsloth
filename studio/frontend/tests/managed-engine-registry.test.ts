@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { EngineStatus } from "../src/features/model-picker/api/engines.ts";
-import { installLocalStorageFake, registerStoreStubResolver } from "./helpers/kit.ts";
+import { installLocalStorageFake, readSrc, registerStoreStubResolver } from "./helpers/kit.ts";
 
 registerStoreStubResolver();
 installLocalStorageFake();
@@ -143,6 +143,15 @@ test("Official lists an installed engine whose active recipe comes from Local", 
     { source: local, engines: [installed] },
     { source: official, engines: [{ ...installed, registry_source: official }] },
   ]);
+});
+
+test("registry settings load local logos with authentication and retry on catalog refresh", () => {
+  const settings = readSrc("features/model-picker/components/inference-engines.tsx");
+  const logo = readSrc("features/model-picker/components/registry-engine-logo.tsx");
+  assert.ok(settings.includes("<RegistryEngineLogo logo={engine.logo_url}"));
+  assert.ok(logo.includes("authFetch(localLogo, {"));
+  assert.ok(logo.includes('cache: "no-store"'));
+  assert.ok(logo.includes('addEventListener("studio-engines-changed", changed)'));
 });
 
 test("an installed registry recipe remains ready while its update is available", () => {
