@@ -245,6 +245,9 @@ class RecipeEngine(ServerEngine):
             "context": str(launch.context),
             "gpu_ids": ",".join(map(str, launch.gpu_ids)),
             "gpu_id": str(launch.gpu_ids[0]) if launch.gpu_ids else "",
+            "gguf_file": launch.options.get("gguf_file") or "",
+            "mtp": launch.options.get("mtp") or "auto",
+            "parallel_requests": str(launch.options.get("parallel_requests") or ""),
         }
         command = _command(spec, values, values["work_dir"])
         if spec.auth_env:

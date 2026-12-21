@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from .engine_specs import SERVER_ENGINES, STACK_ENGINES, EngineRegistrySource, ServerEngine
+from .engine_specs import SERVER_ENGINES, EngineRegistrySource, ServerEngine
 
 REGISTRY_ENV = "UNSLOTH_ENGINE_REGISTRY"
 _MAX_REGISTRY_BYTES = 256 * 1024
@@ -86,6 +86,9 @@ _LAUNCH_VARS = (
     "context",
     "gpu_ids",
     "gpu_id",
+    "gguf_file",
+    "mtp",
+    "parallel_requests",
 )
 
 
@@ -254,6 +257,14 @@ class RegistryContents:
     builtins: dict[str, str | None] = field(default_factory = dict)
 
 
+_PREVIOUS_OFFICIAL_IDS = {
+    "vllm-server": "vllm",
+    "sglang-server": "sglang",
+    "strata-server": "strata",
+    "exllamav3": "tabbyapi",
+}
+
+
 def load_registry(source: RegistrySource, reserved_ids: set[str]) -> RegistryContents:
     return parse_registry(source.read(), source.info, reserved_ids)
 
@@ -269,6 +280,9 @@ def parse_registry(
     registry = _Registry.model_validate(data)
     engines: dict[str, ServerEngine] = {}
     for entry in registry.engines:
+        # Older cached official catalogs and local copies can still supply these recipes.
+        if info.id in ("official", "local") and entry.id in _PREVIOUS_OFFICIAL_IDS:
+            entry = entry.model_copy(update = {"id": _PREVIOUS_OFFICIAL_IDS[entry.id]})
         if entry.id in reserved_ids or entry.id in engines:
             raise ValueError(f"Duplicate or reserved inference engine ID: {entry.id}.")
         if entry.id in {"con", "prn", "aux", "nul"} or (
@@ -295,7 +309,7 @@ def load_configured_registry() -> None:
     try:
         contents = load_registry(
             source,
-            set(SERVER_ENGINES) | set(STACK_ENGINES) | {"auto", "default"},
+            set(SERVER_ENGINES) | {"auto", "default"},
         )
     except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
         detail = (

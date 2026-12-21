@@ -154,12 +154,11 @@ def model_format(model_dir: Optional[Path], model_path: str = "") -> Optional[st
 
 SERVER_ENGINES: dict[str, ServerEngine] = {}
 STACK_ENGINES = ("vllm", "sglang")
+REGISTRY_ENGINE_IDS = frozenset((*STACK_ENGINES, "strata", "tabbyapi"))
 
 
 def is_managed_engine(name: Any) -> bool:
-    return isinstance(name, str) and (
-        name in STACK_ENGINES or bool((engine := SERVER_ENGINES.get(name)) and engine.managed)
-    )
+    return isinstance(name, str) and bool((engine := SERVER_ENGINES.get(name)) and engine.managed)
 
 
 def managed_server_engines() -> dict:
@@ -167,7 +166,7 @@ def managed_server_engines() -> dict:
 
 
 def managed_engine_ids() -> tuple:
-    return (*STACK_ENGINES, *managed_server_engines())
+    return tuple(managed_server_engines())
 
 
 def checked_engine(name: Any, *, allow_auto: bool = True) -> str:
@@ -185,25 +184,10 @@ def register(engine: ServerEngine) -> ServerEngine:
     return engine
 
 
-# Capabilities of the built-in engines that are not loaded from a registry recipe. A
-# registry-loaded engine carries its own `capabilities`; this table covers the built-in
-# stack/managed engines so capability reads behave identically on both paths, and lets a new
-# registry engine opt in by declaring the same flags without touching managed_engine.py.
-_BUILTIN_CAPABILITIES = {
-    "vllm": {"int4_pipeline_constraint": True},
-    "sglang": {"lora_alias_collision": True, "max_port": True, "kv_cache_fp8_with_lora": True},
-}
-
-
 def engine_capability(engine_id: str, name: str, default=False):
-    """Read a declared capability for an engine id.
-
-    Prefers the registered engine's own `capabilities` (registry recipes); falls back to the
-    built-in table so stack/managed engines keep today's behavior when not recipe-loaded."""
+    """Read a capability from the registered engine recipe."""
     caps = getattr(SERVER_ENGINES.get(engine_id), "capabilities", None)
-    if caps is not None:
-        return getattr(caps, name, default)
-    return _BUILTIN_CAPABILITIES.get(engine_id, {}).get(name, default)
+    return getattr(caps, name, default)
 
 
 def server_engine(name: Any) -> Optional[ServerEngine]:
@@ -231,4 +215,4 @@ def identify(probe: Callable[[str], Any]) -> Optional[ServerEngine]:
     return None
 
 
-from . import engine_maya, engine_strata, engine_tabbyapi  # noqa: E402,F401
+from . import engine_maya  # noqa: E402,F401

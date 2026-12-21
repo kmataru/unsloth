@@ -155,7 +155,7 @@ export function precisionAfterEngineSwitch<P extends string>(
 
 export function hasPrecisionChoice(engine: EngineStatus | undefined): boolean {
   if (!engine) return false;
-  return isStackEngine(engine.engine) || (engine.precisions?.length ?? 0) > 1;
+  return isStackEngine(engine.engine, engine) || (engine.precisions?.length ?? 0) > 1;
 }
 
 export function supportsPrecision(

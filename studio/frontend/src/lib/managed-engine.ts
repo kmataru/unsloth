@@ -25,8 +25,11 @@ export function isManagedEngineId(value: unknown): value is ManagedEngineId {
   return typeof value === "string" && value.trim() !== "" && value !== "auto";
 }
 
-export function isStackEngine(value: unknown): boolean {
-  return typeof value === "string" && STACK_ENGINES.includes(value);
+export function isStackEngine(
+  value: unknown,
+  row = knownEngines.find((engine) => engine.engine === value),
+): boolean {
+  return typeof value === "string" && STACK_ENGINES.includes(value) && !row?.registry_source;
 }
 
 /** Strata loads GGUF files in its own server, so the backend reports `is_gguf: false` for them. */
@@ -50,6 +53,7 @@ type EngineCatalogRow = {
   engine: string;
   name?: string | null;
   capabilities?: EngineCapabilities | null;
+  registry_source?: { id: string } | null;
 };
 let knownEngines: readonly EngineCatalogRow[] = [];
 
@@ -107,7 +111,7 @@ export function engineForModel(
   isGguf: boolean,
 ): InferenceEngineId {
   if (!isManagedEngineId(engine)) return "auto";
-  return isGguf && isStackEngine(engine) ? "auto" : engine;
+  return isGguf && STACK_ENGINES.includes(engine) ? "auto" : engine;
 }
 
 export function ggufOnManagedEngine(isGguf: boolean, engine: unknown): boolean {

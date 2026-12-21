@@ -599,7 +599,7 @@ export function InferenceEnginePicker({
   const selected = engines.find((engine) => engine.engine === value);
   const capabilities = engineLaunchCapabilities(value, selected?.capabilities);
   const ready = value === "auto" || isEngineReady(selected);
-  const stackOptions = isStackEngine(value);
+  const stackOptions = isStackEngine(value, selected);
   useEffect(() => {
     onReadyChange(ready);
   }, [ready, onReadyChange]);

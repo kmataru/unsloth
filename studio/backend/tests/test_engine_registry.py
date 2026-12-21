@@ -25,7 +25,7 @@ from core.inference import (
     remote_engine_registries as remote,
     wsl_host,
 )
-from core.inference.engine_specs import Launch
+from core.inference.engine_specs import REGISTRY_ENGINE_IDS, Launch
 
 
 @pytest.fixture
@@ -98,7 +98,7 @@ def test_studio_registers_an_unknown_engine_before_listing(configured, registry_
         timeout = 30,
     )
     engines, references = json.loads(result.stdout.splitlines()[-1])
-    assert {"vllm", "sglang", "strata", "tabbyapi"} <= engines.keys()
+    assert not (REGISTRY_ENGINE_IDS & engines.keys())
     assert engines.get(entry["id"]) == (entry["name"] if configured else None)
     assert references == ({"vllm": "BETA", "next-engine": "Preview"} if configured else {})
 
@@ -112,7 +112,7 @@ def test_bad_registry_keeps_built_in_engines(failure, registry_file, entry, monk
     elif failure == "duplicate-id":
         path = registry_file(entry, entry)
     elif failure == "reserved-id":
-        path = registry_file({**entry, "id": "vllm"})
+        path = registry_file({**entry, "id": "maya"})
     elif failure == "unknown-variable":
         entry["launch"]["argv"].append("${argv_secret}")
         path = registry_file({**entry, "id": "other-id"}, entry)
@@ -184,6 +184,74 @@ def test_force_refresh_checks_local_official_and_community_sources(
     assert remote.SERVER_ENGINES[registered["official"]].version == "3"
     assert remote.SERVER_ENGINES[registered["test:community"]].version == entry["version"]
     assert remote.catalog()["community"][0]["status"] == "cached"
+
+
+def test_official_recipe_uses_existing_install_id_without_overriding_local(
+    monkeypatch, registry_file, entry, github_registries, tmp_path,
+):
+    official, _ = github_registries
+    active = tmp_path / "vllm" / "active.json"
+    active.parent.mkdir()
+    active.write_text(json.dumps({
+        "directory": "env-legacy",
+        "version": "0.30.0",
+        "profile_digest": "old-stack-digest",
+        "host": "wsl",
+        "distro": "Unsloth-Engines-legacy",
+    }), encoding = "utf-8")
+    text = yaml.safe_dump({
+        "schema_version": 2, "engines": [{**entry, "id": "vllm-server"}],
+    })
+    contents = remote._parse(official, text)
+    assert set(contents.engines) == {"vllm"}
+    community = remote._parse(remote.GithubRegistry("test/community"), text)
+    assert next(iter(community.engines)).startswith("github-")
+
+    monkeypatch.setattr(engine_install, "support_reason", lambda *_, **__: None)
+    monkeypatch.setattr(engine_install, "_host_status", lambda *_, **__: {})
+    remote._replace_recipes(official.id, contents.engines)
+    row = engine_install.status("vllm")
+    assert row["registry_source"]["id"] == "official"
+    assert row["installed"] and row["installed_version"] == "0.30.0"
+    assert row["update_available"]
+    assert not row["installed_recipe_available"]
+
+    path = registry_file({**entry, "id": "vllm", "name": "Local vLLM"})
+    monkeypatch.setenv(engine_registry.REGISTRY_ENV, str(path))
+    monkeypatch.setattr(engine_registry, "local_registry_status", "unconfigured")
+    monkeypatch.setattr(engine_registry, "local_registry_builtins", {})
+    remote._load_local()
+    remote._replace_recipes(official.id, contents.engines)
+    row = engine_install.status("vllm")
+    assert row["registry_source"]["id"] == "local"
+    assert row["installed"] and row["name"] == "Local vLLM"
+
+
+@pytest.mark.parametrize("engine_id", sorted(REGISTRY_ENGINE_IDS))
+def test_local_recipes_discover_the_original_native_engine_directories(
+    engine_id, entry, github_registries, monkeypatch, tmp_path,
+):
+    text = yaml.safe_dump({"schema_version": 2, "engines": [{**entry, "id": engine_id}]})
+    contents = engine_registry.parse_registry(
+        text, engine_registry.EngineRegistrySource("local", "Local registry"), set(),
+    )
+    remote._replace_recipes("local", contents.engines)
+    root = tmp_path / engine_id
+    directory = root / "env-original"
+    marker = (
+        directory / "bin" / "python" if engine_id in ("vllm", "sglang")
+        else directory / engine_install.INSTALLED_MARKER
+    )
+    marker.parent.mkdir(parents = True)
+    marker.write_text("0.1", encoding = "utf-8")
+    (root / "active.json").write_text(json.dumps({
+        "directory": directory.name, "version": "0.1", "profile_digest": "old-digest",
+    }), encoding = "utf-8")
+    monkeypatch.setattr(engine_install, "support_reason", lambda *_, **__: None)
+    row = engine_install.status(engine_id)
+    assert row["installed"] and row["installed_version"] == "0.1"
+    assert row["registry_source"]["id"] == "local"
+    assert not row["installed_recipe_available"]
 
 
 def test_community_registry_lifecycle(monkeypatch, entry, registry_file, github_registries):

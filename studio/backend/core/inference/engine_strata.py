@@ -14,7 +14,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .engine_specs import Command, INSTALLED_MARKER, Launch, ServerEngine, register
+from .engine_specs import Command, INSTALLED_MARKER, Launch, ServerEngine
 
 _LISTENER_FILE = "listener.json"
 # "Downloading the model files: 12.3 of 66.4 GB"; SHA-256 checks print figures after "Checking".
@@ -698,6 +698,3 @@ class Strata(ServerEngine):
                 if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
             ]
         return int(post("/v1/messages/count_tokens", request)["input_tokens"])
-
-
-register(Strata())

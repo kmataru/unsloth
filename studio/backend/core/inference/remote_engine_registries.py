@@ -22,7 +22,7 @@ from utils.account_context import OWNER, run_as
 from . import engine_install, engine_registry
 from .engine_registry import RegistryContents
 from .engine_registry_recipes import RecipeEngine
-from .engine_specs import SERVER_ENGINES, STACK_ENGINES, EngineRegistrySource, ServerEngine
+from .engine_specs import REGISTRY_ENGINE_IDS, SERVER_ENGINES, EngineRegistrySource, ServerEngine
 
 OFFICIAL_REPOSITORY = "kmataru/unsloth-registry"
 _SETTING = "inference_engine_registries"
@@ -116,12 +116,15 @@ def _parse(source: GithubRegistry, text: str) -> RegistryContents:
         contents = engine_registry.parse_registry(
             text,
             EngineRegistrySource(source.id, source.repository),
-            set(STACK_ENGINES) | {"auto", "default"},
+            {"auto", "default"},
         )
     except (ValueError, yaml.YAMLError, RecursionError) as exc:
         raise RegistryUnavailable("The repository's engines.yaml does not match Studio's registry schema.") from exc
     engines = {}
     for recipe, engine in contents.engines.items():
+        if source.official and recipe in REGISTRY_ENGINE_IDS:
+            engines[recipe] = engine
+            continue
         # A GitHub recipe can never take over an install from another repository or the local registry.
         key = hashlib.sha256(f"{source.repository}/{recipe}".encode()).hexdigest()[:32]
         engine.id = f"github-{key}-{recipe[:20]}"
@@ -134,11 +137,25 @@ def _publish(engines: dict[str, ServerEngine]) -> None:
     SERVER_ENGINES.update(engines)
 
 
+def _source_id(engine: ServerEngine | None) -> str | None:
+    return engine.registry_source.id if engine is not None and engine.registry_source is not None else None
+
+
 def _replace_recipes(source_id: str, engines: dict[str, ServerEngine]) -> None:
     """Apply validated metadata under registry_lock, preserving installed recipes."""
+    # A configured local recipe takes precedence over the official recipe for the
+    # same former built-in ID. Both refer to the same installation directory.
+    if source_id == "official":
+        engines = {
+            key: engine for key, engine in engines.items()
+            if not (key in REGISTRY_ENGINE_IDS and _source_id(SERVER_ENGINES.get(key)) == "local")
+        }
     existing = {
         key: engine for key, engine in SERVER_ENGINES.copy().items()
-        if engine.registry_source is not None and engine.registry_source.id == source_id
+        if _source_id(engine) == source_id or (
+            source_id == "local" and key in REGISTRY_ENGINE_IDS and key in engines
+            and _source_id(engine) == "official"
+        )
     }
     if (SERVER_ENGINES.keys() - existing.keys()) & engines.keys():
         raise RegistryUnavailable("The registry has a conflicting managed engine ID.")
@@ -222,9 +239,10 @@ def _load_local() -> None:
     if source is None:
         return
     with registry_lock:
-        reserved = set(STACK_ENGINES) | {"auto", "default"} | {
+        reserved = {"auto", "default"} | {
             key for key, engine in SERVER_ENGINES.copy().items()
-            if engine.registry_source is None or engine.registry_source.id != source.info.id
+            if _source_id(engine) != source.info.id
+            and not (key in REGISTRY_ENGINE_IDS and _source_id(engine) == "official")
         }
     try:
         contents = engine_registry.load_registry(source, reserved)

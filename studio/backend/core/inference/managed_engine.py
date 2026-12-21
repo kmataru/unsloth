@@ -500,11 +500,12 @@ def validate_model(
         server = installed_server(engine, installed(engine)) or server
     if server is not None:
         options = _validate_server_model(server, config, hf_token)
-        if engine == "strata":
-            # Always sent: Strata keeps an earlier Off unless told auto.
+        if getattr(getattr(server, "capabilities", None), "mtp", False):
             options["mtp"] = mtp
-            if parallel_requests is not None:
-                options["parallel_requests"] = parallel_requests
+        if parallel_requests is not None and getattr(
+            getattr(server, "capabilities", None), "parallel_requests", False
+        ):
+            options["parallel_requests"] = parallel_requests
         return options
     if config.is_local:
         path = Path(config.path) / "config.json"
@@ -1107,9 +1108,9 @@ class ManagedEngine:
                 if info is None:
                     raise RuntimeError("The selected engine is no longer installed.")
                 self.server = installed_server(self.engine, info)
-                if not can_restore_recipe(self.engine, info):
+                if self.server is None or not can_restore_recipe(self.engine, info):
                     raise RuntimeError("The engine recipe changed. Update the engine in Settings.")
-                port = _free_port(_PORT_LIMIT if engine_capability(self.engine, "max_port") else None)
+                port = _free_port(engine_capability(self.engine, "max_port", None))
                 self.base_url = f"http://127.0.0.1:{port}"
                 if engine_capability(self.engine, "lora_alias_collision") and model_path and ":" in model:
                     # SGLang reserves colons for LoRA aliases. Keep the real path separate.
@@ -1131,100 +1132,12 @@ class ManagedEngine:
                         secrets_to_redact += (child_env["HF_TOKEN"],)
                     stdin = subprocess.PIPE
                     self._guest_environment = info["guest_path"]
-                elif self.server is not None:
+                else:
                     command, child_env, cwd = self._server_command(
                         info, env, gpu_ids, options, model, model_path, port, cancel_event
                     )
                     if self.engine == "strata" and sys.platform == "win32":
                         stdin = subprocess.PIPE
-                elif info.get("host") == "wsl":
-                    command, child_env = self._wsl_command(
-                        info, env, gpu_ids, options, trust_remote_code, model, model_path, port
-                    )
-                    if capture_logs:
-                        # Keep launcher diagnostics in the same encoding as guest stdout.
-                        child_env["WSL_UTF8"] = "1"
-                        # The guest may have received an implicit token from a credential helper.
-                        if child_env.get("HF_TOKEN"):
-                            secrets_to_redact += (child_env["HF_TOKEN"],)
-                    # The guest runner ends the engine when this pipe closes (stop, or Studio dying).
-                    stdin = subprocess.PIPE
-                    self._guest_environment = info["path"]
-                else:
-                    child_env = {
-                        k: v
-                        for k, v in env.items()
-                        if not k.startswith(("PYTHON", "UV_", "PIP_", "SGLANG_", "VLLM_"))
-                    }
-                    from utils.native_path_leases import child_env_without_native_path_secret
-
-                    child_env = child_env_without_native_path_secret(child_env)
-                    child_env.pop("VIRTUAL_ENV", None)
-                    child_env.pop("LD_PRELOAD", None)
-                    child_env.pop("LD_LIBRARY_PATH", None)
-                    if driver := driver_library_path(env):
-                        child_env["LD_LIBRARY_PATH"] = driver
-                    child_env["PATH"] = os.pathsep.join(
-                        [
-                            info["path"] + "/bin",
-                            *([info["studio_prefix"] + "/bin"] if info.get("shared") else []),
-                            child_env.get("PATH", os.defpath),
-                        ]
-                    )
-                    child_env["CUDA_VISIBLE_DEVICES"] = _child_cuda_mask(gpu_ids or [0])
-                    rocm = info.get("platform") == "rocm"
-                    if rocm:
-                        child_env.update(_rocm_visibility(child_env, gpu_ids or [0]))
-                    child_env["PYTHONNOUSERSITE"] = "1"
-                    _point_tls_at_studio_ca_bundle(child_env)
-                    from .engine_install import engine_root
-
-                    cache = (
-                        engine_root()
-                        / self.engine
-                        / "cache"
-                        / self._cache_key(info, model, gpu_ids, options)
-                    )
-                    child_env["VLLM_CACHE_ROOT"] = str(cache)
-                    child_env["TORCHINDUCTOR_CACHE_DIR"] = str(cache / "inductor")
-                    child_env["TRITON_CACHE_DIR"] = str(cache / "triton")
-                    # FlashInfer's JIT build files name this env's sources; a shared ~/.cache outlives a replaced env.
-                    child_env["FLASHINFER_WORKSPACE_BASE"] = info["path"]
-                    child_env.pop("CUDA_PATH", None)
-                    _apply_cuda_environment(child_env, info, os.pathsep)
-                    measure = (
-                        (lambda ids: _engine_memory_rows(info, child_env, ids)) if rocm else None
-                    )
-                    memory_fraction = gpu_memory_fraction(
-                        gpu_ids or [0],
-                        memory_reserve_mib(self.engine, options),
-                        RESERVE_SHARE,
-                        measure,
-                    )
-                    child_env.update(self._native_runtime_env(info, len(gpu_ids or [0])))
-                    child_env.update(self.adapter.key_environment(self.key))
-                    command = self.adapter.command(
-                        info["path"] + "/bin/python",
-                        model_path or model,
-                        port,
-                        self.key,
-                        self.context,
-                        memory_fraction,
-                        len(gpu_ids or [0]),
-                        **(
-                            {
-                                "options": {**options, "engine_version": info.get("version")},
-                                "trust_remote_code": trust_remote_code,
-                            }
-                            if options
-                            else {}
-                        ),
-                        **(
-                            {"served_model_name": model}
-                            if model_path and model_path != model
-                            else {}
-                        ),
-                    )
                 self.process = spawn_on_lifetime_thread(
                     lambda: subprocess.Popen(
                         command,
@@ -1390,16 +1303,14 @@ class ManagedEngine:
         hub_cache = None
         model_data_dir = None
         if self.engine == "strata":
-            from .engine_strata import STRATA_CACHE_DIR, qwen4_catalog_build
+            from .engine_strata import STRATA_CACHE_DIR
             from utils.hf_cache_settings import get_hf_cache_paths
 
             paths = get_hf_cache_paths()
             hub_cache = Path(env.get("HF_HUB_CACHE") or paths.hub_cache)
             # An engine repair rotates env-* directories. Weights must outlive that rotation.
             model_data_dir = hub_cache / STRATA_CACHE_DIR
-            gguf_file = (options or {}).get("gguf_file")
-            build = qwen4_catalog_build(model, gguf_file)
-            if not local and not build:
+            if not local:
                 local = self._local_snapshot(model, env, options)
         elif not local:
             local = self._local_snapshot(model, env, options)
