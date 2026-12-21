@@ -173,6 +173,19 @@ test("More engines reuses the Quickstart navigation in registry order", () => {
   assert.match(settings, /active=\{registryTab\}\s+onChange=\{setRegistryTab\}/);
 });
 
+test("registry managers appear only in their respective tabs", () => {
+  const settings = readSrc("features/model-picker/components/inference-engines.tsx");
+  const official = settings.indexOf('registryTab === "official"');
+  const community = settings.indexOf('registryTab === "community"');
+  const local = settings.indexOf('registryTab === "local"');
+  const end = settings.indexOf("</SettingsSection>", local);
+  assert.ok(official >= 0 && official < community && community < local && local < end);
+  assert.doesNotMatch(settings.slice(official, community), /<EngineRegistryManager/);
+  assert.match(settings.slice(community, local), /<EngineRegistryManager kind="community"/);
+  assert.match(settings.slice(local, end), /<EngineRegistryManager kind="local"/);
+  assert.equal(settings.match(/<EngineRegistryManager/g)?.length, 2);
+});
+
 test("registry settings load local logos with authentication and retry on catalog refresh", () => {
   const settings = readSrc("features/model-picker/components/inference-engines.tsx");
   const logo = readSrc("features/model-picker/components/registry-engine-logo.tsx");

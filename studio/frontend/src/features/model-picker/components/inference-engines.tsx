@@ -512,28 +512,34 @@ export function InferenceEnginesSection({
             {registryTab === "community" && (
               <>
                 {registries?.community.map((source) => renderRegistry(source, true))}
-                {(!registries || registries.community.length === 0) && catalogMessage(t(
-                  registries ? "managedEngines.noCommunityRegistries" : "managedEngines.registryLoading",
-                ))}
+                {!registries
+                  ? catalogMessage(t("managedEngines.registryLoading"))
+                  : !manageRegistries && registries.community.length === 0 &&
+                      catalogMessage(t("managedEngines.noCommunityRegistries"))}
+                {manageRegistries && (
+                  <div className="mt-4">
+                    <EngineRegistryManager kind="community" registries={registries?.community ?? null} />
+                  </div>
+                )}
               </>
             )}
             {registryTab === "local" && (
               <>
                 {!registries
                   ? catalogMessage(t("managedEngines.registryLoading"))
-                  : localFolders.length === 0 && catalogMessage(t("managedEngines.noLocalRegistries"))}
+                  : !manageRegistries && localFolders.length === 0 &&
+                      catalogMessage(t("managedEngines.noLocalRegistries"))}
                 {localFolders.map((source) => renderRegistry(source, true))}
+                {manageRegistries && (
+                  <div className="mt-4">
+                    <EngineRegistryManager kind="local" registries={registries ? localFolders : null} />
+                  </div>
+                )}
               </>
             )}
           </div>
         </div>
       </SettingsSection>
-      {manageRegistries && (
-        <>
-          <EngineRegistryManager kind="community" registries={registries?.community ?? null} />
-          <EngineRegistryManager kind="local" registries={registries ? localFolders : null} />
-        </>
-      )}
     </>
   );
 }
