@@ -45,6 +45,10 @@ export function EngineUpdateBanner({ enabled }: { enabled: boolean }) {
   });
   if (!offers.length) return null;
 
+  function dismissOffers() {
+    setDismissed((previous) => new Set([...previous, ...offers.map(({ key }) => key)]));
+  }
+
   return (
     <div className={cn(STACKED_UPDATE_BANNER_WIDTH, "shrink-0")} data-testid="engine-update-banner">
       <div className={UPDATE_BANNER_SURFACE}>
@@ -52,9 +56,7 @@ export function EngineUpdateBanner({ enabled }: { enabled: boolean }) {
           type="button"
           aria-label={t("managedEngines.dismissUpdateNotice")}
           className="absolute right-3 top-3 flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() =>
-            setDismissed((previous) => new Set([...previous, ...offers.map(({ key }) => key)]))
-          }
+          onClick={dismissOffers}
         >
           <HugeiconsIcon icon={Cancel01Icon} aria-hidden="true" className="size-4" strokeWidth={2} />
         </button>
@@ -83,11 +85,12 @@ export function EngineUpdateBanner({ enabled }: { enabled: boolean }) {
           size="sm"
           variant="primary"
           className="mt-4 h-auto self-end rounded-full px-3 py-2 text-ui-13"
-          onClick={() =>
+          onClick={() => {
+            dismissOffers();
             useSettingsDialogStore.getState().openDialog("resources", {
               scrollTarget: "resources-engines",
-            })
-          }
+            });
+          }}
         >
           {t("managedEngines.reviewUpdates")}
         </Button>
