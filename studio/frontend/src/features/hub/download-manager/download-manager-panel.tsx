@@ -7,13 +7,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useEngines } from "@/features/model-picker/hooks/use-engines";
 import {
   audioCppDisplayName,
   isAudioCppFolderId,
 } from "../../audio/audio-cpp-catalog";
-import { hasAuthToken, mustChangePassword } from "@/features/auth/session";
-import { isTauri } from "@/lib/api-base";
 import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
 import { cn } from "@/lib/utils";
 import {
@@ -23,7 +20,6 @@ import {
   Download01Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useRouterState } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import {
   type ManagedDownload,
@@ -45,6 +41,7 @@ import { assetLabel, isRequiredAssetJob } from "./required-assets";
 import { queuedStagedEntries, useStagedDownloadQueues } from "./staged-download-queue";
 import { isTrainingDownloadVariant } from "./training-downloads";
 import { useTrainingDownloads } from "./use-training-downloads";
+import { useDownloadManagerEnabled } from "./use-download-manager-enabled";
 
 type RowSubject = Pick<
   ManagedDownload,
@@ -82,18 +79,6 @@ function selectActiveJobCount(state: {
     if (job.state === "running" || job.state === "cancelling") count += 1;
   }
   return count;
-}
-
-function canUseDownloadManager(pathname: string): boolean {
-  if (isTauri) return true;
-  if (
-    pathname === "/login" ||
-    pathname === "/change-password" ||
-    pathname === "/signup"
-  ) {
-    return false;
-  }
-  return hasAuthToken() && !mustChangePassword();
 }
 
 function repoLabel(repoId: string): string {
@@ -302,9 +287,7 @@ function DownloadRow({
 export function DownloadManagerPanel({
   positioned = true,
 }: { positioned?: boolean } = {}) {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const enabled = canUseDownloadManager(pathname);
-  useEngines(enabled, true);
+  const enabled = useDownloadManagerEnabled();
   useTrainingDownloads(enabled);
   useHubDownloadQueue();
   const [collapsed, setCollapsed] = useState(false);

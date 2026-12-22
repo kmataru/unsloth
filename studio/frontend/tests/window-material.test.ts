@@ -593,9 +593,15 @@ test("the update cards that float like toasts take the glass toast surface", () 
 	assert.match(css, /html\[data-glass\^="liquid"\]\[data-glass-menus\] :is\(\[data-sonner-toast\]\[data-styled="true"\], \.toast-surface, \.glass-card\) \{/);
 	// Transparent keeps toasts opaque; the cards re-resolve the palette at full alpha like the toaster.
 	assert.match(css, /html\[data-glass-clear\] #root :is\(\[data-sonner-toaster\], \.toast-surface\) \{\n\s*--clear-alpha: 100%;/);
-	for (const file of ["components/llama-update-banner.tsx", "components/tauri/update-banner.tsx", "components/web/update-banner.tsx"]) {
+	for (const file of ["components/tauri/update-banner.tsx", "components/web/update-banner.tsx"]) {
 		const source = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
 		assert.match(source, /className="toast-surface /, file);
+	}
+	const sharedSurface = readFileSync(new URL("../src/components/update/update-banner-surface.ts", import.meta.url), "utf8");
+	assert.match(sharedSurface, /"toast-surface /);
+	for (const file of ["components/llama-update-banner.tsx", "components/engine-update-banner.tsx"]) {
+		const source = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+		assert.match(source, /className=\{(?:cn\(\s*)?UPDATE_BANNER_SURFACE\b/, file);
 	}
 });
 
