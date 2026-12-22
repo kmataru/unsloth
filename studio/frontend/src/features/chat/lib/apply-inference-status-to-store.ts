@@ -176,6 +176,7 @@ function residentEngineParams(status: InferenceStatusResponse) {
     engineGpuMemoryUtilization: status.engine_gpu_memory_utilization ?? null,
     engineMtp: status.engine_mtp ?? "auto",
     engineParallelRequests: status.engine_parallel_requests ?? null,
+    engineOptions: status.engine_options ?? {},
     // As requested, so a model started with --no-load-in-4bit reloads in 16-bit too. vLLM / SGLang
     // record false because they take engine_precision instead, so they leave the choice alone.
     ...((status.engine ?? "auto") === "auto"
@@ -383,7 +384,7 @@ export function applyActiveModelStatusToStore(
       (status.is_mlx ?? false) ||
       (status.is_npu ?? false),
     isMlx: (status.is_mlx ?? false) || (status.is_npu ?? false),
-    isStrata: isGgufEngine(status.engine),
+    isStrata: isGgufEngine(status.engine, status.engine_model_format),
     seedLoadParams,
     modelChanged: slotsModelChanged,
     // Both fields: older records still carry the MLX pin in maxSeqLength.

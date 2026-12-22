@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from string import Template
 from typing import Annotated, Literal, Protocol
@@ -13,6 +14,8 @@ from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+from models.engine_options import EngineOptionId, EngineOptionValue
 
 from .engine_specs import EngineRegistrySource, ServerEngine
 
@@ -89,6 +92,7 @@ _LAUNCH_VARS = (
     "gguf_file",
     "mtp",
     "parallel_requests",
+    "run_options",
 )
 
 
@@ -201,6 +205,62 @@ class Capabilities(_Schema):
     parallel_requests: bool = False
 
 
+class RunOptionChoice(_Schema):
+    value: Annotated[str, StringConstraints(pattern = r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,62}$")]
+    label: _Text
+
+
+class RunOption(_Schema):
+    id: EngineOptionId
+    label: _Text
+    description: _Text | None = None
+    kind: Literal["choice", "integer", "number", "boolean"]
+    default: EngineOptionValue | None = None
+    minimum: float | None = None
+    maximum: float | None = None
+    unquantized_only: bool = False
+    choices: Annotated[list[RunOptionChoice], Field(max_length = 32)] = Field(default_factory = list)
+    args: Annotated[list[_EnvValue], Field(max_length = 16)] = Field(default_factory = list)
+
+    def checked(self, value):
+        if self.kind == "choice":
+            valid = isinstance(value, str) and any(value == item.value for item in self.choices)
+        elif self.kind == "boolean":
+            valid = type(value) is bool
+        else:
+            valid = (
+                (type(value) is int or (self.kind == "number" and type(value) is float))
+                and abs(value) <= 2**53 - 1
+                and isfinite(value)
+                and (self.minimum is None or value >= self.minimum)
+                and (self.maximum is None or value <= self.maximum)
+            )
+        if not valid:
+            raise ValueError(f"Invalid value for {self.label}.")
+        return value
+
+    @model_validator(mode = "after")
+    def check_definition(self):
+        if self.kind == "choice":
+            if not self.choices or len({choice.value for choice in self.choices}) != len(self.choices):
+                raise ValueError("Run option choices must be nonempty and unique.")
+        elif self.choices:
+            raise ValueError("Only choice run options can declare choices.")
+        if self.minimum is not None or self.maximum is not None:
+            if self.kind not in ("integer", "number") or any(
+                not isfinite(limit) for limit in (self.minimum, self.maximum) if limit is not None
+            ) or (self.minimum is not None and self.maximum is not None and self.minimum > self.maximum):
+                raise ValueError("Run option bounds must form a valid numeric range.")
+        if self.default is not None:
+            self.checked(self.default)
+        for arg in self.args:
+            try:
+                Template(arg).substitute(value = "")
+            except KeyError as exc:
+                raise ValueError("An option argument can use only the value variable.") from exc
+        return self
+
+
 class EngineEntry(_Schema):
     id: _Slug
     name: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 100)]
@@ -212,6 +272,7 @@ class EngineEntry(_Schema):
     gpu_selection: Literal["studio", "physical", "automatic"] = "studio"
     single_gpu: bool = False
     capabilities: Capabilities = Field(default_factory = Capabilities)
+    run_options: Annotated[list[RunOption], Field(max_length = 32)] = Field(default_factory = list)
     readiness: Readiness = Field(default_factory = Readiness)
     launch: LaunchCommand | None = None
     variants: Annotated[list[RecipeVariant], Field(min_length = 1)]
@@ -220,10 +281,16 @@ class EngineEntry(_Schema):
     def check_variants(self):
         if len({variant.id for variant in self.variants}) != len(self.variants):
             raise ValueError("Recipe variant IDs must be unique.")
+        if len({option.id for option in self.run_options}) != len(self.run_options):
+            raise ValueError("Recipe run option IDs must be unique.")
         for variant in self.variants:
             launch = variant.launch or self.launch
             if launch is None:
                 raise ValueError(f"Recipe variant {variant.id} needs a launch command.")
+            if any(not option.args for option in self.run_options) and (
+                "run_options" not in launch.variables(_LAUNCH_VARS)
+            ):
+                raise ValueError("Launch command must accept run options.")
             if variant.match.requires_nvidia and variant.match.gpu_platform != "cuda":
                 raise ValueError("NVIDIA requirements require gpu_platform: cuda.")
             if variant.target == "wsl2" and (

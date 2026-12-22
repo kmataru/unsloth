@@ -668,6 +668,7 @@ def test_wsl_recipe_targets_windows_x64_and_preserves_native_digests(entry, monk
     native = engine_registry.EngineEntry.model_validate(entry)
     old_schema = native.model_dump(mode = "json", exclude = {"name", "badge"})
     del old_schema["variants"][0]["target"]
+    del old_schema["run_options"]
     digest = hashlib.sha256(json.dumps(old_schema, sort_keys = True).encode()).hexdigest()
     assert engine_registry_recipes.RecipeEngine(native).digest() == digest
 
@@ -681,6 +682,34 @@ def test_wsl_recipe_targets_windows_x64_and_preserves_native_digests(entry, monk
     monkeypatch.setattr(wsl_host, "native_machine", lambda: "x86_64")
     assert recipe.select_variant("cuda").target == "wsl2"
     assert recipe.digest() != digest
+
+
+def test_run_options_validate_defaults_legacy_values_and_launch_arguments(entry, tmp_path):
+    entry["run_options"] = [
+        {"id": "parallel_requests", "label": "Requests", "kind": "integer",
+         "minimum": 1, "maximum": 16, "args": ["--parallel", "${value}"]},
+        {"id": "eager", "label": "Eager", "kind": "boolean", "args": ["--eager"]},
+        {"id": "mtp", "label": "Draft", "kind": "choice", "default": "on",
+         "choices": [{"value": "on", "label": "On"}, {"value": "off", "label": "Off"}]},
+    ]
+    entry["launch"]["argv"].append("${run_options}")
+    recipe = engine_registry_recipes.RecipeEngine(engine_registry.EngineEntry.model_validate(entry))
+    for values in ({"parallel_requests": True}, {"parallel_requests": 17},
+                   {"mtp": "--unsafe"}, {"unknown": 10}):
+        with pytest.raises(ValueError, match = "Invalid value|Unknown run option"):
+            recipe.resolve_run_options(values)
+    assert recipe.resolve_run_options({"mtp": None}, {"mtp": "off"}) == {"mtp": "on"}
+    values = recipe.resolve_run_options({"eager": True, "mtp": "off"}, {"parallel_requests": 8})
+    recipe.install(tmp_path, lambda *_: None, lambda *_: None, variant = recipe.select_variant("cuda"))
+    launch = Launch(tmp_path, "/a model", "model", 1234, "secret", 4096, [0], tmp_path)
+    launch.options = {"recipe_options": values}
+    for command in (recipe.command(launch), recipe.command(launch, guest_dir = "/guest")):
+        assert json.loads(command.argv[-4]) == {"parallel_requests": 8, "eager": True, "mtp": "off"}
+        assert command.argv[-3:] == ["--parallel", "8", "--eager"]
+
+    entry["launch"]["argv"].pop()
+    with pytest.raises(ValueError, match = "accept run options"):
+        engine_registry.EngineEntry.model_validate(entry)
 
 
 def test_wsl_recipe_install_launch_and_rollback(entry, tmp_path, monkeypatch):

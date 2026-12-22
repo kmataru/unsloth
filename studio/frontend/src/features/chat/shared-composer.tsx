@@ -1824,7 +1824,7 @@ export function SharedComposer({
           engine: paneEngine,
           engine_precision: ownConfig.enginePrecision ?? "auto",
           engine_parallelism: ownConfig.engineParallelism ?? "tensor",
-          ...engineLaunchFieldsFromParams(ownConfig),
+          ...engineLaunchFieldsFromParams(ownConfig, paneEngine),
           ...nonStackEngineFields(paneEngine),
           load_in_4bit: paneEngine === "auto" && ownConfig.loadIn4bit !== false,
           ...(!targetIsGguf && paneEngine !== "auto" && ownConfig.selectedGpuIds !== undefined

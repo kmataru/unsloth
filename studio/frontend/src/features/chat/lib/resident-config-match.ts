@@ -22,12 +22,14 @@ import {
 
 import type { InferenceStatusResponse } from "../types/api";
 import {
+  engineOptionsForEngine,
   engineLaunchCapabilities,
   isGgufEngine,
   isManagedEngineId,
   isStackEngine,
 } from "../../../lib/managed-engine.ts";
 import { isCpuFallbackReason } from "./gpu-placement";
+import { engineOptionsSignature } from "../../../lib/engine-run-options.ts";
 
 type ResidentRuntime = Pick<
   InferenceStatusResponse,
@@ -39,6 +41,8 @@ type ResidentRuntime = Pick<
   | "engine_gpu_memory_utilization"
   | "engine_mtp"
   | "engine_parallel_requests"
+  | "engine_options"
+  | "engine_model_format"
   | "load_in_4bit"
   | "context_length"
   | "requested_context_length"
@@ -599,6 +603,9 @@ export function residentRuntimeMatchesConfig(
     return true;
   }
   if ((status.engine ?? "auto") !== (config.engine ?? "auto")) return false;
+  if (isManagedEngineId(status.engine) &&
+    engineOptionsSignature(status.engine_options) !==
+      engineOptionsSignature(engineOptionsForEngine(status.engine, config.engineOptions))) return false;
   if (
     (status.engine ?? "auto") === "auto" &&
     typeof status.load_in_4bit === "boolean" &&
@@ -625,7 +632,7 @@ export function residentRuntimeMatchesConfig(
         (config.engineGpuMemoryUtilization ?? null))
     )
       return false;
-    if (isGgufEngine(status.engine)) {
+    if (isGgufEngine(status.engine, status.engine_model_format)) {
       // A GGUF load reads only customContextLength, and 0 asks for Auto.
       if (
         standing.resolveContextLength(config.customContextLength ?? null) !==

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import type { EngineOptions, EngineRunOption } from "./engine-run-options.ts";
+
 export type ManagedEngineId = string;
 export type InferenceEngineId = "auto" | ManagedEngineId;
 
@@ -32,9 +34,11 @@ export function isStackEngine(
   return typeof value === "string" && STACK_ENGINES.includes(value) && !row?.registry_source;
 }
 
-/** Strata loads GGUF files in its own server, so the backend reports `is_gguf: false` for them. */
-export function isGgufEngine(value: unknown): boolean {
-  return value === "strata";
+/** Managed servers report a separate input format from Studio's built-in llama.cpp runtime. */
+export function isGgufEngine(value: unknown, modelFormat?: string | null): boolean {
+  if (modelFormat) return modelFormat === "gguf";
+  const formats = knownEngines.find((engine) => engine.engine === value)?.formats;
+  return formats?.length === 1 ? formats[0] === "gguf" : value === "strata";
 }
 
 export interface EngineCapabilities {
@@ -54,11 +58,26 @@ type EngineCatalogRow = {
   name?: string | null;
   capabilities?: EngineCapabilities | null;
   registry_source?: { id: string } | null;
+  formats?: string[] | null;
+  run_options?: EngineRunOption[] | null;
 };
 let knownEngines: readonly EngineCatalogRow[] = [];
 
 export function rememberEngineCatalog(engines: readonly EngineCatalogRow[]): void {
   knownEngines = engines;
+}
+
+export function engineDeclaresRunOption(engine: unknown, id: string): boolean {
+  return knownEngines.find((row) => row.engine === engine)?.run_options?.some((option) => option.id === id) ?? false;
+}
+
+export function engineOptionsForEngine(engine: unknown, values?: EngineOptions): EngineOptions {
+  if (!isManagedEngineId(engine) || !values) return {};
+  const definitions = knownEngines.find((row) => row.engine === engine)?.run_options;
+  if (definitions === undefined) return values;
+  return Object.fromEntries(
+    (definitions ?? []).filter(({ id }) => Object.hasOwn(values, id)).map(({ id }) => [id, values[id]]),
+  );
 }
 
 export function engineLaunchCapabilities(
@@ -68,8 +87,8 @@ export function engineLaunchCapabilities(
   // Built-in Strata and older backends omit these fields. Explicit false still wins.
   const legacySupport = engine === "strata";
   return {
-    mtp: capabilities?.mtp ?? legacySupport,
-    parallel_requests: capabilities?.parallel_requests ?? legacySupport,
+    mtp: engineDeclaresRunOption(engine, "mtp") || (capabilities?.mtp ?? legacySupport),
+    parallel_requests: engineDeclaresRunOption(engine, "parallel_requests") || (capabilities?.parallel_requests ?? legacySupport),
   };
 }
 
@@ -111,6 +130,8 @@ export function engineForModel(
   isGguf: boolean,
 ): InferenceEngineId {
   if (!isManagedEngineId(engine)) return "auto";
+  const row = knownEngines.find((item) => item.engine === engine);
+  if (row?.formats?.length) return engineLoadsModel(row, { isGguf }) ? engine : "auto";
   return isGguf && STACK_ENGINES.includes(engine) ? "auto" : engine;
 }
 

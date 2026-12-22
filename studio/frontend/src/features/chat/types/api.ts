@@ -64,6 +64,7 @@ export interface ListLorasResponse {
 }
 
 export interface LoadModelRequest {
+  engine_options?: import("../../../lib/engine-run-options.ts").EngineOptions;
   engine_parallelism?: "tensor" | "pipeline" | "data";
   engine_precision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
   engine_kv_cache_dtype?: "auto" | "fp8";
@@ -236,6 +237,8 @@ export function isMultimodalResponse(
 }
 
 export interface LoadModelResponse {
+  engine_options?: import("../../../lib/engine-run-options.ts").EngineOptions;
+  engine_model_format?: string | null;
   engine_parallelism?: "tensor" | "pipeline" | "data";
   engine_precision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
   engine_kv_cache_dtype?: "auto" | "fp8";
@@ -370,6 +373,8 @@ export interface UnloadModelRequest {
 }
 
 export interface InferenceStatusResponse {
+  engine_options?: import("../../../lib/engine-run-options.ts").EngineOptions;
+  engine_model_format?: string | null;
   /** The 4-bit setting the resident non-GGUF load was requested with; null for GGUF. */
   load_in_4bit?: boolean | null;
   engine_parallelism?: "tensor" | "pipeline" | "data";

@@ -11,6 +11,7 @@ import {
 } from "@/features/chat/stores/chat-runtime-store";
 import { reconcileTensorSplit } from "@/hooks/gpu-tensor-split";
 import { defaultInferenceParams } from "@/features/chat/presets/preset-policy";
+import { EMPTY_ENGINE_OPTIONS, engineOptionsSignature } from "../../../lib/engine-run-options.ts";
 // Separate module so hosts needing only the signature skip the chat runtime store.
 import { gpuFieldsSignature } from "./config-signature";
 import {
@@ -44,6 +45,7 @@ export function applyPerModelConfigToRuntime(
   const engineGpuMemoryUtilization = config.engineGpuMemoryUtilization ?? null;
   const engineMtp = config.engineMtp ?? "auto";
   const engineParallelRequests = config.engineParallelRequests ?? null;
+  const engineOptions = config.engineOptions ?? EMPTY_ENGINE_OPTIONS;
   const loadIn4bit = config.loadIn4bit !== false;
   if (
     maxSeqLength !== store.params.maxSeqLength ||
@@ -56,6 +58,7 @@ export function applyPerModelConfigToRuntime(
       (store.params.engineGpuMemoryUtilization ?? null) ||
     engineMtp !== (store.params.engineMtp ?? "auto") ||
     engineParallelRequests !== (store.params.engineParallelRequests ?? null) ||
+    engineOptionsSignature(engineOptions) !== engineOptionsSignature(store.params.engineOptions) ||
     loadIn4bit !== (store.params.loadIn4bit !== false)
   ) {
     store.setParams({
@@ -69,6 +72,7 @@ export function applyPerModelConfigToRuntime(
       engineGpuMemoryUtilization,
       engineMtp,
       engineParallelRequests,
+      engineOptions,
       loadIn4bit,
     });
   }
@@ -159,6 +163,7 @@ export function currentRuntimePerModelConfig(
     engineGpuMemoryUtilization: s.params.engineGpuMemoryUtilization ?? null,
     engineMtp: s.params.engineMtp ?? "auto",
     engineParallelRequests: s.params.engineParallelRequests ?? null,
+    engineOptions: s.params.engineOptions ?? EMPTY_ENGINE_OPTIONS,
     loadIn4bit: s.params.loadIn4bit !== false,
     customContextLength: s.customContextLength ?? null,
     maxSeqLength: options.includeMaxSeqLength
@@ -227,6 +232,7 @@ export function perModelConfigsEqual(
       (b.engineGpuMemoryUtilization ?? null) &&
     (a.engineMtp ?? "auto") === (b.engineMtp ?? "auto") &&
     (a.engineParallelRequests ?? null) === (b.engineParallelRequests ?? null) &&
+    engineOptionsSignature(a.engineOptions) === engineOptionsSignature(b.engineOptions) &&
     (a.loadIn4bit !== false) === (b.loadIn4bit !== false) &&
     (a.customContextLength ?? null) === (b.customContextLength ?? null) &&
     normalizeMaxSeqLength(a.maxSeqLength) ===

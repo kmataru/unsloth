@@ -18,6 +18,8 @@ const { loadedConfigSignature } = await import(
 const { residentRuntimeMatchesConfig } = await import(
   "../src/features/chat/lib/resident-config-match.ts"
 );
+const { engineLaunchFieldsFromParams } = await import("../src/features/chat/lib/engine-launch-fields.ts");
+const { rememberEngineCatalog } = await import("../src/lib/managed-engine.ts");
 
 test("stored launch options survive normalization and bad ones fall back to unset", () => {
   const kept = normalizePerModelConfig({
@@ -80,4 +82,23 @@ test("a resident engine launched with other options does not satisfy the pick", 
     ),
     false,
   );
+});
+
+test("registry settings persist and only the active recipe's settings go to the server", () => {
+  const engine = "community-example";
+  rememberEngineCatalog([{
+    engine, registry_source: { id: "community" }, formats: ["gguf"],
+    run_options: [{ id: "prefill", label: "Prefill", kind: "integer", choices: [] }],
+  }]);
+  try {
+    const config = normalizePerModelConfig({
+      engine, engineOptions: { prefill: 256, obsolete: true },
+    });
+    assert.deepEqual(config.engineOptions, { prefill: 256, obsolete: true });
+    assert.deepEqual(engineLaunchFieldsFromParams(config).engine_options, { prefill: 256 });
+    assert.deepEqual(engineLaunchFieldsFromParams(config, "auto").engine_options, {});
+    assert.notEqual(loadedConfigSignature(config), loadedConfigSignature({ ...config, engineOptions: { prefill: 512 } }));
+  } finally {
+    rememberEngineCatalog([]);
+  }
 });

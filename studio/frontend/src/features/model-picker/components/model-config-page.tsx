@@ -5211,7 +5211,37 @@ export function ModelConfigPage({
           </>
         )}
         {!targetIsMlx && !targetIsNpu && !classifiedIsDiffusion && !target.meta.isLora && !target.meta.audioType && (
-          <InferenceEnginePicker expanded={advancedExpanded} isGguf={target.isGguf} parallelism={config.engineParallelism ?? "tensor"} onParallelismChange={engineParallelism => update({ engineParallelism })} precision={config.enginePrecision ?? "auto"} onPrecisionChange={enginePrecision => update({ enginePrecision })} kvCacheDtype={config.engineKvCacheDtype ?? "auto"} onKvCacheDtypeChange={engineKvCacheDtype => update({ engineKvCacheDtype })} gpuMemoryUtilization={config.engineGpuMemoryUtilization ?? null} onGpuMemoryUtilizationChange={engineGpuMemoryUtilization => update({ engineGpuMemoryUtilization })} seed={config.engineSeed ?? null} onSeedChange={engineSeed => update({ engineSeed })} mtp={config.engineMtp ?? "auto"} onMtpChange={engineMtp => update({ engineMtp })} parallelRequests={config.engineParallelRequests ?? null} onParallelRequestsChange={engineParallelRequests => update({ engineParallelRequests })} value={engineForModel(config.engine, target.isGguf)} onChange={engine => update({ engine })} onReadyChange={setEngineReady} onUse={handleRun} gpuIds={config.selectedGpuIds} onGpuChange={(ids, indexKind) => update({ selectedGpuIds: ids, selectedGpuIndexKind: indexKind ?? "physical" })} />
+          <InferenceEnginePicker
+            expanded={advancedExpanded}
+            isGguf={target.isGguf}
+            legacyOptions={{
+              parallelism: config.engineParallelism === "tensor" ? null : config.engineParallelism ?? null,
+              precision: config.enginePrecision === "auto" ? null : config.enginePrecision ?? null,
+              kv_cache_dtype: config.engineKvCacheDtype === "auto" ? null : config.engineKvCacheDtype ?? null,
+              gpu_memory_utilization: config.engineGpuMemoryUtilization ?? null,
+              seed: config.engineSeed ?? null,
+              mtp: config.engineMtp === "auto" ? null : config.engineMtp ?? null,
+              parallel_requests: config.engineParallelRequests ?? null,
+            }}
+            runOptions={config.engineOptions}
+            onRunOptionChange={(id, value) => update({ engineOptions: { ...config.engineOptions, [id]: value } })}
+            value={engineForModel(config.engine, target.isGguf)}
+            onChange={(engine) => update({
+              engine,
+              engineOptions: {},
+              engineParallelism: "tensor",
+              enginePrecision: "auto",
+              engineKvCacheDtype: "auto",
+              engineGpuMemoryUtilization: null,
+              engineSeed: null,
+              engineMtp: "auto",
+              engineParallelRequests: null,
+            })}
+            onReadyChange={setEngineReady}
+            onUse={handleRun}
+            gpuIds={config.selectedGpuIds}
+            onGpuChange={(ids, indexKind) => update({ selectedGpuIds: ids, selectedGpuIndexKind: indexKind ?? "physical" })}
+          />
         )}
       </div>
 

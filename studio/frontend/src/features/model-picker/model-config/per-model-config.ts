@@ -3,8 +3,10 @@
 
 import { normalizeTensorSplit } from "@/hooks/gpu-tensor-split";
 import type { GpuIndexKind } from "@/hooks/use-gpu-info";
+import { type EngineOptions, normalizeEngineOptions } from "../../../lib/engine-run-options.ts";
 import {
   type InferenceEngineId,
+  engineDeclaresRunOption,
   engineLaunchCapabilities,
   isManagedEngineId,
   isStackEngine,
@@ -29,6 +31,7 @@ import {
 } from "@/lib/speculative-modes";
 
 export interface PerModelConfig {
+  engineOptions?: EngineOptions;
   engineParallelism?: "tensor" | "pipeline" | "data";
   enginePrecision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
   engineKvCacheDtype?: "auto" | "fp8";
@@ -1204,19 +1207,21 @@ function normalizeV1(partial: RawConfig): PerModelConfig {
       : null;
   const engine = isManagedEngineId(partial.engine) ? partial.engine : "auto";
   const stackOptions = engine === "auto" || isStackEngine(engine);
+  const accepts = (option: string) => stackOptions || engineDeclaresRunOption(engine, option);
   const capabilities = engineLaunchCapabilities(engine);
   return {
-    engineParallelism: stackOptions && (partial.engineParallelism === "pipeline" || partial.engineParallelism === "data")
+    engineParallelism: accepts("parallelism") && (partial.engineParallelism === "pipeline" || partial.engineParallelism === "data")
       ? partial.engineParallelism : "tensor",
-    enginePrecision: stackOptions && ["bf16", "fp16", "int4", "int8", "fp8"].includes(
+    enginePrecision: accepts("precision") && ["bf16", "fp16", "int4", "int8", "fp8"].includes(
       partial.enginePrecision ?? "",
     )
       ? partial.enginePrecision
       : "auto",
     engine,
-    engineKvCacheDtype: stackOptions && partial.engineKvCacheDtype === "fp8" ? "fp8" : "auto",
-    engineSeed: stackOptions ? normalizeEngineSeed(partial.engineSeed) : null,
-    engineGpuMemoryUtilization: stackOptions
+    engineOptions: engine === "auto" ? {} : normalizeEngineOptions(partial.engineOptions),
+    engineKvCacheDtype: accepts("kv_cache_dtype") && partial.engineKvCacheDtype === "fp8" ? "fp8" : "auto",
+    engineSeed: accepts("seed") ? normalizeEngineSeed(partial.engineSeed) : null,
+    engineGpuMemoryUtilization: accepts("gpu_memory_utilization")
       ? normalizeEngineGpuMemoryUtilization(partial.engineGpuMemoryUtilization)
       : null,
     engineMtp:
@@ -1537,6 +1542,7 @@ export function isDefaultConfig(config: PerModelConfig): boolean {
     (config.engine ?? "auto") === "auto" &&
     (config.enginePrecision ?? "auto") === "auto" &&
     (config.engineParallelism ?? "tensor") === "tensor" &&
+    Object.keys(config.engineOptions ?? {}).length === 0 &&
     (config.engineKvCacheDtype ?? "auto") === "auto" &&
     config.engineSeed == null &&
     config.engineGpuMemoryUtilization == null &&

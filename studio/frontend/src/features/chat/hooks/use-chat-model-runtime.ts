@@ -1685,7 +1685,7 @@ export function useChatModelRuntime() {
               const live = useChatRuntimeStore.getState();
               const platform = usePlatformStore.getState();
               const residentIsGguf =
-                (status.is_gguf ?? false) || isGgufEngine(status.engine);
+                (status.is_gguf ?? false) || isGgufEngine(status.engine, status.engine_model_format);
               return resolveLoadMaxSeqLength({
                 modelId,
                 ggufVariant,
@@ -2048,6 +2048,7 @@ export function useChatModelRuntime() {
           engineGpuMemoryUtilization: null,
           engineMtp: "auto",
           engineParallelRequests: null,
+          engineOptions: {},
           loadIn4bit: true,
         });
       }
@@ -2856,7 +2857,7 @@ export function useChatModelRuntime() {
                   : clearedServerTuningState();
             // Keep the user's pin so an Auto load stays Auto; MLX pins the same way.
             const keepCustomCtx = resolveExplicitCtxPin(
-              loadResponse.is_gguf || targetIsMlx || isGgufEngine(loadResponse.engine)
+              loadResponse.is_gguf || targetIsMlx || isGgufEngine(loadResponse.engine, loadResponse.engine_model_format)
                 ? explicitCtxPin
                 : null,
             );

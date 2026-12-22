@@ -3,6 +3,7 @@
 
 import { authFetch } from "@/features/auth";
 import { readFastApiError } from "@/lib/format-fastapi-error";
+import type { EngineRunOption } from "../../../lib/engine-run-options.ts";
 import {
   type EngineCapabilities,
   type InferenceEngineId,
@@ -50,6 +51,10 @@ export interface EngineStatus {
   logo_url?: string | null;
   /** Declarative behavior flags from the registry recipe; absent on older backends/built-ins. */
   capabilities?: EngineCapabilities | null;
+  run_options?: EngineRunOption[] | null;
+  run_options_update_available?: boolean;
+  single_gpu?: boolean;
+  uses_selected_gpus?: boolean;
   registry_source?: { id: string; name: string } | null;
   formats?: string[];
   version: string;

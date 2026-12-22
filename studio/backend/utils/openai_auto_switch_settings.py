@@ -14,6 +14,7 @@ from typing import Any, Mapping, Optional
 
 from picker.schemas import MAX_CHAT_TEMPLATE_BYTES
 from core.inference.engine_specs import is_managed_engine
+from models.engine_options import stored_engine_options
 from utils.reasoning_budget import validate_reasoning_budget_message
 from utils.account_context import OWNER, AccountContext, current_account, is_owner_context, run_as
 
@@ -468,6 +469,8 @@ def normalize_model_override(
     parallel = _bounded_int(payload.get("engine_parallel_requests"), minimum = 1, maximum = 64)
     if parallel is not None:
         entry["engine_parallel_requests"] = parallel
+    if "engine" in entry and (options := stored_engine_options(payload.get("engine_options"))):
+        entry["engine_options"] = options
 
     extra_args = payload.get("llama_extra_args")
     if isinstance(extra_args, (list, tuple)) and extra_args:
@@ -711,6 +714,16 @@ def model_override_load_kwargs(override: dict[str, Any], *, is_gguf: bool) -> di
         ):
             if key in override:
                 kwargs[key] = override[key]
+        if "engine_options" in override:
+            from core.inference.engine_install import installed, installed_server
+
+            engine = override["engine"]
+            options = override["engine_options"]
+            server = installed_server(engine, installed(engine))
+            definitions = getattr(server, "run_options", None)
+            if definitions is not None:
+                options = {setting.id: options[setting.id] for setting in definitions if setting.id in options}
+            kwargs["engine_options"] = options
         kwargs["load_in_4bit"] = False
         if override.get("gpu_ids") is not None:
             kwargs["gpu_ids"] = override["gpu_ids"]

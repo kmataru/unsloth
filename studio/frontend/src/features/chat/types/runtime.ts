@@ -2,10 +2,12 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import type { InferenceEngineId } from "@/lib/managed-engine";
+import type { EngineOptions } from "../../../lib/engine-run-options.ts";
 
 export type MinPMode = "server-default" | "custom";
 
 export interface InferenceParams {
+  engineOptions?: EngineOptions;
   engineParallelism?: "tensor" | "pipeline" | "data";
   enginePrecision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
   engineKvCacheDtype?: "auto" | "fp8";
@@ -73,6 +75,7 @@ export type PersistedInferenceParams = Partial<
     | "engineGpuMemoryUtilization"
     | "engineMtp"
     | "engineParallelRequests"
+    | "engineOptions"
     | "loadIn4bit"
   >
 >;

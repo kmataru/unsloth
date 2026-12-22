@@ -1383,6 +1383,7 @@ def status(engine: str) -> dict:
     source = server.registry_source if server is not None else None
     install_reason = support_reason(engine, wait = False)
     runtime = installed_server(engine, info) if info and source is not None else server
+    run_options = getattr(runtime, "run_options", ())
     reason = (
         support_reason(engine, wait = False, server = runtime)
         if runtime is not None and runtime is not server
@@ -1394,7 +1395,13 @@ def status(engine: str) -> dict:
         "badge": server.badge if server is not None else None,
         "logo": getattr(server, "logo", None) if server is not None else None,
         "logo_url": _logo_url(getattr(server, "logo", None), source),
-        "capabilities": _capabilities_of(server),
+        "capabilities": _capabilities_of(runtime or server),
+        "run_options": [option.model_dump(exclude = {"args"}) for option in run_options] or None,
+        "run_options_update_available": bool(
+            info and not current and getattr(server, "run_options", ()) != run_options
+        ),
+        "single_gpu": bool(getattr(runtime or server, "single_gpu", False)),
+        "uses_selected_gpus": bool(getattr(runtime or server, "uses_selected_gpus", True)),
         "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
         "formats": list((runtime or server).formats) if server is not None else ["safetensors"],
         "version": wanted["version"],

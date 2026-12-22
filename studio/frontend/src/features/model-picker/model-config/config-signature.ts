@@ -5,6 +5,7 @@
 // writes back stale saved values.
 
 import type { PerModelConfig } from "./per-model-config";
+import { engineOptionsSignature } from "../../../lib/engine-run-options.ts";
 
 // Uses the store's "absent == default" coalescing.
 export function gpuFieldsSignature(config: PerModelConfig): string {
@@ -51,6 +52,7 @@ export function loadedConfigSignature(
     config.engineGpuMemoryUtilization ?? "",
     config.engineMtp ?? "auto",
     config.engineParallelRequests ?? "",
+    engineOptionsSignature(config.engineOptions),
     config.loadIn4bit === false ? "16" : "4",
     config.customContextLength ?? "",
     config.maxSeqLength ?? "",

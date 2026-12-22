@@ -422,6 +422,7 @@ def _validate_server_model(server, config, hf_token) -> dict:
     local = Path(config.path) if getattr(config, "is_local", False) else None
     found = model_format(local, str(getattr(config, "path", None) or config.identifier))
     metadata = {}
+    quant = None
     if found != "gguf":
         try:
             if local is not None:
@@ -431,6 +432,8 @@ def _validate_server_model(server, config, hf_token) -> dict:
                 source = Path(hf_hub_download(config.identifier, "config.json", token = hf_token))
             metadata = json.loads(source.read_text(encoding = "utf-8"))
         except Exception:
+            metadata = {}
+        if not isinstance(metadata, dict):
             metadata = {}
         if isinstance(metadata, dict) and metadata:
             text_config = metadata.get("text_config")
@@ -466,6 +469,11 @@ def _validate_server_model(server, config, hf_token) -> dict:
         "parallelism": "tensor",
         "is_vision": bool(metadata.get("vision_config") or getattr(config, "is_vision", False)),
         "model_format": found,
+        "prequantized": bool(quant) or found in ("gguf", "exl3", "gptq", "awq"),
+        "mla_attention": bool(
+            (metadata["text_config"] if isinstance(metadata.get("text_config"), dict) else metadata)
+            .get("kv_lora_rank")
+        ),
     }
     if gguf_file:
         options["gguf_file"] = gguf_file
@@ -493,6 +501,7 @@ def validate_model(
     gpu_memory_utilization = None,
     mtp = "auto",
     parallel_requests = None,
+    engine_options = None,
 ) -> dict:
     """Check plain metadata before releasing the previous resident model."""
     server = SERVER_ENGINES.get(engine)
@@ -500,6 +509,29 @@ def validate_model(
         server = installed_server(engine, installed(engine)) or server
     if server is not None:
         options = _validate_server_model(server, config, hf_token)
+        if getattr(server, "run_options", None):
+            legacy = {
+                "precision": precision if precision != "auto" else None,
+                "parallelism": parallelism if parallelism != "tensor" else None,
+                "kv_cache_dtype": kv_cache_dtype if kv_cache_dtype != "auto" else None,
+                "seed": seed,
+                "gpu_memory_utilization": gpu_memory_utilization,
+                "mtp": mtp if mtp != "auto" else None,
+                "parallel_requests": parallel_requests,
+            }
+            resolved = server.resolve_run_options(engine_options or {}, legacy)
+            for setting in server.run_options:
+                if setting.unquantized_only and setting.id in resolved and options["prequantized"]:
+                    raise ValueError(f"{setting.label} is only supported for unquantized checkpoints.")
+            if (
+                getattr(server.capabilities, "kv_cache_fp8_with_lora", False)
+                and resolved.get("kv_cache_dtype") == "fp8" and options["mla_attention"]
+            ):
+                raise ValueError(f"{server.name} cannot use an FP8 KV cache with this model's attention.")
+            options["recipe_options"] = resolved
+            options["engine_options"] = engine_options or {}
+            options.update({key: value for key, value in legacy.items() if value is not None})
+            return options
         if getattr(getattr(server, "capabilities", None), "mtp", False):
             options["mtp"] = mtp
         if parallel_requests is not None and getattr(

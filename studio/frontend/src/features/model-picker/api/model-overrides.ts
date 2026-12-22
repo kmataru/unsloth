@@ -6,6 +6,7 @@
 import { normalizeTensorSplit, reconcileTensorSplit } from "@/hooks/gpu-tensor-split";
 import { authFetch } from "@/features/auth";
 import type { InferenceEngineId } from "@/lib/managed-engine";
+import type { EngineOptions } from "../../../lib/engine-run-options.ts";
 import type { GpuIndexKind } from "@/hooks/gpu-selection";
 import { readFastApiError } from "@/lib/format-fastapi-error";
 import {
@@ -26,6 +27,7 @@ import { forgetPerModelConfigsForOverrideKeys } from "../model-config/saved-run-
 const OVERRIDES_URL = "/api/settings/openai-auto-switch/overrides";
 
 export interface ApiModelOverride {
+  engine_options?: EngineOptions;
   engine_parallelism?: "tensor" | "pipeline" | "data";
   engine_precision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
   engine?: InferenceEngineId;
@@ -391,6 +393,7 @@ export function fromApiOverride(
     engineMtp: override.engine_mtp ?? local.engineMtp ?? "auto",
     engineParallelRequests:
       override.engine_parallel_requests ?? local.engineParallelRequests ?? null,
+    engineOptions: override.engine_options ?? local.engineOptions,
     customContextLength: serverStatesPin
       ? (override.custom_context_length ?? null)
       : local.customContextLength,
@@ -464,6 +467,7 @@ export function toApiOverride(config: PerModelConfig | null): ApiModelOverride {
     engine_gpu_memory_utilization: config.engineGpuMemoryUtilization ?? null,
     engine_mtp: config.engineMtp ?? "auto",
     engine_parallel_requests: config.engineParallelRequests ?? null,
+    engine_options: config.engineOptions ?? {},
     // Sent even at Auto: the server keeps a stored knob the payload omits.
     mlx_ple_offload: config.mlxPleOffload ?? null,
     mlx_expert_offload: config.mlxExpertOffload ?? null,

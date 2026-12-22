@@ -6,7 +6,6 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { IconTabNav } from "@/components/icon-tab-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
   Select,
@@ -36,42 +35,29 @@ import { type Ref, useEffect, useRef, useState } from "react";
 import {
   engineDisplayName,
   engineGpusPickable,
-  engineLaunchCapabilities,
   engineStage,
-  isStackEngine,
 } from "@/lib/managed-engine";
 import {
   type EngineDownloadEstimate,
   type EngineStatus,
   type GitHubEngineRegistry,
   type LocalEngineRegistry,
-  hasPrecisionChoice,
   type InferenceEngine,
   changeEngine,
   enginesForModel,
   estimateEngineDownload,
   groupEnginesByRegistry,
-  precisionAfterEngineSwitch,
   isEngineReady,
-  supportsPrecision,
   wslNoticeKey,
 } from "../api/engines";
 import { useEngines } from "../hooks/use-engines";
 import { EngineRegistryManager } from "./engine-registry-manager";
 import { RegistryEngineLogo } from "./registry-engine-logo";
+import { EngineRunOptions } from "./engine-run-options";
+import { EMPTY_ENGINE_OPTIONS, type EngineOptions, type EngineOptionValue } from "@/lib/engine-run-options";
 
 const nameOf = (engine: EngineStatus) =>
   engineDisplayName(engine.engine, [engine]);
-const PRECISION_LABELS = [
-  ["bf16", "BF16 (16-bit)"],
-  ["fp16", "FP16 (16-bit)"],
-  ["int4", "4-bit"],
-  ["int8", "INT8 (8-bit)"],
-  ["fp8", "FP8 (8-bit)"],
-] as const;
-// Ceilings below Studio's measured budget; it never raises the engine past what is free.
-const GPU_MEMORY_LIMITS = [0.95, 0.9, 0.8, 0.7, 0.5, 0.3] as const;
-const STRATA_PARALLEL_CHOICES = [1, 2, 4, 8, 16, 32, 64] as const;
 
 function EngineDownloadSize({ engineId }: { engineId: string }) {
   const t = useT();
@@ -592,22 +578,11 @@ export function InferenceEnginePicker({
   onReadyChange,
   onUse,
   gpuIds,
-  parallelism = "tensor",
-  onParallelismChange,
-  precision = "auto",
-  onPrecisionChange,
-  kvCacheDtype = "auto",
-  onKvCacheDtypeChange,
-  gpuMemoryUtilization = null,
-  onGpuMemoryUtilizationChange,
-  seed = null,
-  onSeedChange,
   onGpuChange,
   isGguf = false,
-  mtp = "auto",
-  onMtpChange,
-  parallelRequests = null,
-  onParallelRequestsChange,
+  legacyOptions = EMPTY_ENGINE_OPTIONS,
+  runOptions = EMPTY_ENGINE_OPTIONS,
+  onRunOptionChange,
 }: {
   expanded: boolean;
   value: InferenceEngine;
@@ -615,25 +590,11 @@ export function InferenceEnginePicker({
   onReadyChange: (ready: boolean) => void;
   onUse: () => void;
   gpuIds?: number[] | null;
-  parallelism?: "tensor" | "pipeline" | "data";
-  onParallelismChange: (mode: "tensor" | "pipeline" | "data") => void;
-  precision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
-  onPrecisionChange: (
-    precision: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8",
-  ) => void;
-  kvCacheDtype?: "auto" | "fp8";
-  onKvCacheDtypeChange: (dtype: "auto" | "fp8") => void;
-  gpuMemoryUtilization?: number | null;
-  onGpuMemoryUtilizationChange: (fraction: number | null) => void;
-  seed?: number | null;
-  onSeedChange: (seed: number | null) => void;
-  // Physical cards, or CUDA devices on an R570+ MIG host: the kind the listed cards carry.
   onGpuChange: (ids: number[], indexKind: GpuIndexKind | null) => void;
   isGguf?: boolean;
-  mtp?: "auto" | "on" | "off";
-  onMtpChange?: (mtp: "auto" | "on" | "off") => void;
-  parallelRequests?: number | null;
-  onParallelRequestsChange?: (count: number | null) => void;
+  legacyOptions?: EngineOptions;
+  runOptions?: EngineOptions;
+  onRunOptionChange: (id: string, value: EngineOptionValue) => void;
 }) {
   const { engines: allEngines, error } = useEngines();
   const engines = enginesForModel(allEngines, { isGguf });
@@ -647,22 +608,11 @@ export function InferenceEnginePicker({
       ? [devices[0].index]
       : [0];
   const selected = engines.find((engine) => engine.engine === value);
-  const capabilities = engineLaunchCapabilities(value, selected?.capabilities);
   const ready = value === "auto" || isEngineReady(selected);
-  const stackOptions = isStackEngine(value, selected);
   useEffect(() => {
     onReadyChange(ready);
   }, [ready, onReadyChange]);
-  // A precision kept from another GPU (INT4 saved on NVIDIA, opened on AMD) resets once the
-  // engine's status says it is unsupported, not only on an engine switch.
-  useEffect(() => {
-    if (!selected) return;
-    const kept = precisionAfterEngineSwitch(precision, selected);
-    if (kept !== precision) onPrecisionChange(kept);
-  }, [selected, precision, onPrecisionChange]);
-  const blockedStrata = engines.find(
-    (engine) => engine.engine === "strata" && engine.requires_full_install,
-  );
+  const blockedStrata = engines.find((engine) => engine.requires_full_install);
   const needsFallback = !!selected?.requires_full_install;
   const showInstallNotice = needsFallback || (value === "auto" && blockedStrata?.installed);
   const allBlocked = engines.every((engine) => engine.unsupported_reason);
@@ -683,14 +633,7 @@ export function InferenceEnginePicker({
         ) : (
           <Select
             value={value}
-            onValueChange={(next) => {
-              const kept = precisionAfterEngineSwitch(
-                precision,
-                engines.find((engine) => engine.engine === next),
-              );
-              if (kept !== precision) onPrecisionChange(kept);
-              onChange(next as InferenceEngine);
-            }}
+            onValueChange={(next) => onChange(next as InferenceEngine)}
           >
             <SelectTrigger
               className="w-44"
@@ -734,12 +677,7 @@ export function InferenceEnginePicker({
       )}
       {selected && !needsFallback && (
         <>
-          {stackOptions && selected.platform !== "rocm" && (
-            <p className="text-ui-12 text-muted-foreground">
-              {t("managedEngines.scope")}
-            </p>
-          )}
-          {gpuPickable && devices && devices.length > 0 && (
+          {gpuPickable && selected.uses_selected_gpus !== false && devices && devices.length > 0 && (
             <div
               role="group"
               aria-label={t("managedEngines.gpu")}
@@ -767,7 +705,7 @@ export function InferenceEnginePicker({
                       onCheckedChange={(next) =>
                         onGpuChange(
                           next
-                            ? [...selectedGpuIds, device.index]
+                            ? selected.single_gpu ? [device.index] : [...selectedGpuIds, device.index]
                             : selectedGpuIds.filter(
                                 (id) => id !== device.index,
                               ),
@@ -778,269 +716,18 @@ export function InferenceEnginePicker({
                   </label>
                 );
               })}
-              {stackOptions && selectedGpuIds.length > 1 && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-3 text-ui-13">
-                    <span>{t("managedEngines.parallelism")}</span>
-                    <Select
-                      value={parallelism}
-                      onValueChange={(value) =>
-                        onParallelismChange(value as typeof parallelism)
-                      }
-                    >
-                      <SelectTrigger
-                        className="w-52"
-                        aria-label={t("managedEngines.parallelism")}
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="tensor">
-                          {t("managedEngines.tensor")}
-                        </SelectItem>
-                        <SelectItem value="pipeline">
-                          {t("managedEngines.pipeline")}
-                        </SelectItem>
-                        <SelectItem value="data">
-                          {t("managedEngines.data")}
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <p className="text-ui-12 text-muted-foreground">
-                    {parallelism === "tensor"
-                      ? t("managedEngines.tensorParallel", {
-                          count: selectedGpuIds.length,
-                        })
-                      : parallelism === "pipeline"
-                        ? t("managedEngines.pipelineHelp")
-                        : t("managedEngines.dataHelp")}
-                  </p>
-                </div>
-              )}
             </div>
           )}
-          {hasPrecisionChoice(selected) && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3 text-ui-13">
-                <span>{t("managedEngines.precision")}</span>
-                <Select
-                  value={precision}
-                  onValueChange={(value) =>
-                    onPrecisionChange(value as typeof precision)
-                  }
-                >
-                  <SelectTrigger
-                    className="w-44"
-                    aria-label={t("managedEngines.precision")}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">
-                      {t("managedEngines.precisionAuto")}
-                    </SelectItem>
-                    {PRECISION_LABELS.map(([value, label]) => (
-                      <SelectItem
-                        key={value}
-                        value={value}
-                        disabled={!supportsPrecision(selected, value)}
-                      >
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <p className="text-ui-12 text-muted-foreground">
-                {t("managedEngines.precisionHelp")}
-              </p>
-            </div>
+          {selected.run_options && (
+            <EngineRunOptions
+              definitions={selected.run_options}
+              values={runOptions}
+              legacy={legacyOptions}
+              onChange={onRunOptionChange}
+            />
           )}
-          {stackOptions && (
-            <>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-ui-13">
-                  <span>{t("managedEngines.kvCache")}</span>
-                  <Select
-                    value={kvCacheDtype}
-                    onValueChange={(value) =>
-                      onKvCacheDtypeChange(value as typeof kvCacheDtype)
-                    }
-                  >
-                    <SelectTrigger
-                      className="w-44"
-                      aria-label={t("managedEngines.kvCache")}
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">
-                        {t("managedEngines.precisionAuto")}
-                      </SelectItem>
-                      <SelectItem value="fp8">
-                        {t("managedEngines.kvCacheFp8")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <p className="text-ui-12 text-muted-foreground">
-                  {t("managedEngines.kvCacheHelp")}
-                </p>
-              </div>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-ui-13">
-                  <span>{t("managedEngines.gpuMemory")}</span>
-                  <Select
-                    value={
-                      gpuMemoryUtilization == null
-                        ? "auto"
-                        : String(gpuMemoryUtilization)
-                    }
-                    onValueChange={(value) =>
-                      onGpuMemoryUtilizationChange(
-                        value === "auto" ? null : Number(value),
-                      )
-                    }
-                  >
-                    <SelectTrigger
-                      className="w-44"
-                      aria-label={t("managedEngines.gpuMemory")}
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">
-                        {t("managedEngines.gpuMemoryAuto")}
-                      </SelectItem>
-                      {/* A stored value off the preset list stays selectable. */}
-                      {[
-                        ...new Set([
-                          ...GPU_MEMORY_LIMITS,
-                          ...(gpuMemoryUtilization == null
-                            ? []
-                            : [gpuMemoryUtilization]),
-                        ]),
-                      ]
-                        .sort((a, b) => b - a)
-                        .map((fraction) => (
-                          <SelectItem key={fraction} value={String(fraction)}>
-                            {`${Math.round(fraction * 100)}%`}
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <p className="text-ui-12 text-muted-foreground">
-                  {t("managedEngines.gpuMemoryHelp")}
-                </p>
-              </div>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-ui-13">
-                  <span>{t("managedEngines.seed")}</span>
-                  <Input
-                    className="w-44"
-                    type="number"
-                    inputMode="numeric"
-                    min={0}
-                    max={2 ** 31 - 1}
-                    step={1}
-                    aria-label={t("managedEngines.seed")}
-                    placeholder={t("managedEngines.seedPlaceholder")}
-                    value={seed ?? ""}
-                    onChange={(event) => {
-                      const raw = event.target.value.trim();
-                      const next = Number(raw);
-                      onSeedChange(
-                        raw !== "" &&
-                          Number.isInteger(next) &&
-                          next >= 0 &&
-                          next <= 2 ** 31 - 1
-                          ? next
-                          : null,
-                      );
-                    }}
-                  />
-                </div>
-                <p className="text-ui-12 text-muted-foreground">
-                  {t("managedEngines.seedHelp")}
-                </p>
-              </div>
-            </>
-          )}
-          {capabilities.mtp && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3 text-ui-13">
-                <span>{t("managedEngines.strataMtp")}</span>
-                <Select
-                  value={mtp}
-                  onValueChange={(value) => onMtpChange?.(value as typeof mtp)}
-                >
-                  <SelectTrigger
-                    className="w-44"
-                    aria-label={t("managedEngines.strataMtp")}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">
-                      {t("managedEngines.strataAuto")}
-                    </SelectItem>
-                    <SelectItem value="on">
-                      {t("managedEngines.strataOn")}
-                    </SelectItem>
-                    <SelectItem value="off">
-                      {t("managedEngines.strataOff")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <p className="text-ui-12 text-muted-foreground">
-                {t("managedEngines.strataMtpHelp")}
-              </p>
-            </div>
-          )}
-          {capabilities.parallel_requests && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3 text-ui-13">
-                <span>{t("managedEngines.strataParallel")}</span>
-                <Select
-                  value={parallelRequests == null ? "auto" : String(parallelRequests)}
-                  onValueChange={(value) =>
-                    onParallelRequestsChange?.(
-                      value === "auto" ? null : Number(value),
-                    )
-                  }
-                >
-                  <SelectTrigger
-                    className="w-44"
-                    aria-label={t("managedEngines.strataParallel")}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">
-                      {t("managedEngines.strataAuto")}
-                    </SelectItem>
-                    {[
-                      ...new Set([
-                        ...STRATA_PARALLEL_CHOICES,
-                        ...(parallelRequests == null ? [] : [parallelRequests]),
-                      ]),
-                    ]
-                      .sort((a, b) => a - b)
-                      .map((count) => (
-                        <SelectItem key={count} value={String(count)}>
-                          {count}
-                        </SelectItem>
-                      ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <p className="text-ui-12 text-muted-foreground">
-                {t("managedEngines.strataParallelHelp")}
-              </p>
-            </div>
+          {selected.run_options_update_available && (
+            <p className="text-ui-12 text-muted-foreground">{t("managedEngines.updateRunOptions")}</p>
           )}
           <EngineInstall
             key={selected.engine}

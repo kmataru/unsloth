@@ -68,6 +68,7 @@ class RecipeEngine(ServerEngine):
         self.badge = entry.badge
         self.logo = entry.logo
         self.capabilities = entry.capabilities
+        self.run_options = entry.run_options
         self.version = entry.version
         self.formats = tuple(entry.formats)
         self.single_gpu = entry.single_gpu
@@ -76,6 +77,8 @@ class RecipeEngine(ServerEngine):
         self.picks_context = bool(entry.readiness.context_field)
         self.health_path = entry.readiness.path
         data = entry.model_dump(mode = "json", exclude = {"name", "badge"})
+        if not self.run_options:
+            data.pop("run_options")  # Keep receipts created before run options were introduced.
         for variant in data["variants"]:
             if variant["target"] == "native":
                 del variant["target"]  # Keep the digest of existing native installations.
@@ -84,6 +87,29 @@ class RecipeEngine(ServerEngine):
 
     def digest(self) -> str:
         return self._digest
+
+    def resolve_run_options(self, overrides, legacy = None) -> dict:
+        if not self.run_options:
+            return {}
+        declared = {option.id: option for option in self.run_options}
+        if unknown := overrides.keys() - declared.keys():
+            raise ValueError(f"Unknown run option for {self.name}: {', '.join(sorted(unknown))}.")
+        result = {}
+        for key, option in declared.items():
+            if key in overrides:
+                value = overrides[key] if overrides[key] is not None else option.default
+            else:
+                value = (legacy or {}).get(key)
+                if value is not None:
+                    try:
+                        option.checked(value)
+                    except ValueError:
+                        value = None  # An old preset may contain a choice this recipe no longer offers.
+                if value is None:
+                    value = option.default
+            if value is not None:
+                result[key] = option.checked(value)
+        return result
 
     def remember_recipe(self, directory: Path) -> None:
         from .engine_install import _atomic_json
@@ -235,6 +261,7 @@ class RecipeEngine(ServerEngine):
     def command(self, launch: Launch, *, guest_dir = None, guest_work_dir = None) -> Command:
         variant = self.installed_variant(launch.env_path)
         spec = variant.launch or self._entry.launch
+        run_options = self.resolve_run_options(launch.options.get("recipe_options") or {})
         values = {
             **self._common_values(guest_dir or launch.env_path, wsl = guest_dir is not None),
             "work_dir": str(guest_work_dir or launch.workdir),
@@ -248,8 +275,12 @@ class RecipeEngine(ServerEngine):
             "gguf_file": launch.options.get("gguf_file") or "",
             "mtp": launch.options.get("mtp") or "auto",
             "parallel_requests": str(launch.options.get("parallel_requests") or ""),
+            "run_options": json.dumps(run_options),
         }
         command = _command(spec, values, values["work_dir"])
+        for option in self.run_options:
+            if option.args and (value := run_options.get(option.id)) is not None and value is not False:
+                command.argv.extend(Template(arg).substitute(value = str(value)) for arg in option.args)
         if spec.auth_env:
             command.env[spec.auth_env] = launch.key
             command.auth_env = spec.auth_env
