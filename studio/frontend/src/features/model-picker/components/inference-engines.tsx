@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/select";
 import { useIsAccountOwner } from "@/features/auth";
 import { ApiProviderLogo } from "@/features/chat/api-provider-logo";
+import { formatBytes } from "@/features/hub/lib/format";
 import { FullInstallDialog } from "@/features/settings/components/full-install-dialog";
 import { useFullInstallUpgrade } from "@/hooks/use-full-install-upgrade";
 import { SettingsRow } from "@/features/settings/components/settings-row";
@@ -28,7 +29,6 @@ import {
   useGpuDevices,
 } from "@/hooks/use-gpu-info";
 import { useSystemInfo } from "@/hooks/use-system";
-import { formatGiB } from "@/lib/memory/format";
 import { Folder01Icon } from "@/lib/folder-icons";
 import { useTimeFormat, withTimeFormat } from "@/lib/time-format";
 import { cn } from "@/lib/utils";
@@ -41,6 +41,7 @@ import {
   isStackEngine,
 } from "@/lib/managed-engine";
 import {
+  type EngineDownloadEstimate,
   type EngineStatus,
   type GitHubEngineRegistry,
   type LocalEngineRegistry,
@@ -48,6 +49,7 @@ import {
   type InferenceEngine,
   changeEngine,
   enginesForModel,
+  estimateEngineDownload,
   groupEnginesByRegistry,
   precisionAfterEngineSwitch,
   isEngineReady,
@@ -70,6 +72,39 @@ const PRECISION_LABELS = [
 // Ceilings below Studio's measured budget; it never raises the engine past what is free.
 const GPU_MEMORY_LIMITS = [0.95, 0.9, 0.8, 0.7, 0.5, 0.3] as const;
 const STRATA_PARALLEL_CHOICES = [1, 2, 4, 8, 16, 32, 64] as const;
+
+function EngineDownloadSize({ engineId }: { engineId: string }) {
+  const t = useT();
+  const [estimate, setEstimate] = useState<EngineDownloadEstimate | null>(null);
+
+  useEffect(() => {
+    const request = new AbortController();
+    void estimateEngineDownload(engineId, request.signal).then(
+      (result) => {
+        if (!request.signal.aborted) setEstimate(result);
+      },
+      () => {
+        if (!request.signal.aborted) {
+          setEstimate({ download_bytes: null, complete: false });
+        }
+      },
+    );
+    return () => request.abort();
+  }, [engineId]);
+
+  let message = t("managedEngines.estimatingDownloadSize");
+  if (estimate) {
+    message = estimate.download_bytes
+      ? t(
+          estimate.complete
+            ? "managedEngines.estimatedDownloadSize"
+            : "managedEngines.partialDownloadSize",
+          { size: formatBytes(estimate.download_bytes) },
+        )
+      : t("managedEngines.unknownDownloadSize");
+  }
+  return <p role="status">{message}</p>;
+}
 
 export function EngineInstall({
   engine,
@@ -254,13 +289,19 @@ export function EngineInstall({
               ? t("managedEngines.confirmSized", {
                   engine: nameOf(engine),
                   version: engine.version,
-                  size: formatGiB(engine.download_bytes / 1024 ** 3),
+                  size: formatBytes(engine.download_bytes),
                 })
               : t("managedEngines.confirm", {
                   engine: nameOf(engine),
                   version: engine.version,
                 })}
           </p>
+          {!engine.download_bytes && canInstall && !busy && !running && (
+            <EngineDownloadSize
+              key={`${engine.engine}:${engine.version}`}
+              engineId={engine.engine}
+            />
+          )}
           {wslNoticeKey(engine) && (
             <p>{t(wslNoticeKey(engine)!, { engine: nameOf(engine) })}</p>
           )}

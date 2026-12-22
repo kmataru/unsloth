@@ -1457,6 +1457,25 @@ def _safe_download_bytes(engine: str) -> int | None:
         return None
 
 
+def estimate_download(engine: str) -> dict:
+    """Resolve download metadata only when the owner opens install confirmation."""
+    from .engine_download_estimate import estimate_recipe
+    from .engine_registry_recipes import RecipeEngine
+
+    server = SERVER_ENGINES.get(engine)
+    if isinstance(server, RecipeEngine):
+        gpu = gpu_platform()
+        variant = _select_recipe_variant(server, gpu)
+        size, complete = (
+            estimate_recipe(variant, server.version, _uv_executable(), gpu)
+            if variant else (None, False)
+        )
+    else:
+        size = _safe_download_bytes(engine)
+        complete = size is not None
+    return {"download_bytes": size, "complete": complete}
+
+
 def _update(engine: str, **values) -> None:
     if "state" in values:
         _forget_priced_plans()
@@ -1916,6 +1935,11 @@ def _install(
             lease.__exit__(None, None, None)
 
 
+def _select_recipe_variant(server: ServerEngine, gpu: str):
+    rows = (_driver_rows(None) or ()) if gpu == "cuda" and server.uses_selected_gpus else ()
+    return server.select_variant(gpu, rows)
+
+
 def _install_server(engine: str, cancel: threading.Event, server: ServerEngine) -> None:
     from .engine_registry_recipes import RecipeEngine
 
@@ -1943,8 +1967,7 @@ def _install_server(engine: str, cancel: threading.Event, server: ServerEngine) 
 
         progress("installing", f"Installing {server.name}")
         if isinstance(server, RecipeEngine):
-            rows = (_driver_rows(None) or ()) if gpu == "cuda" and server.uses_selected_gpus else ()
-            variant = server.select_variant(gpu, rows)
+            variant = _select_recipe_variant(server, gpu)
             if variant is None:
                 raise RuntimeError(f"No {server.name} install recipe matches this host.")
             if variant.target == "wsl2":

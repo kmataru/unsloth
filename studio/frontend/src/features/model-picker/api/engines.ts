@@ -272,6 +272,27 @@ async function changeRegistrySource(
   window.dispatchEvent(new Event("studio-engines-changed"));
 }
 
+export interface EngineDownloadEstimate {
+  download_bytes: number | null;
+  complete: boolean;
+}
+
+export async function estimateEngineDownload(
+  engine: string,
+  signal: AbortSignal,
+): Promise<EngineDownloadEstimate> {
+  const response = await authFetch(
+    `/api/engines/${encodeURIComponent(engine)}/download-estimate`,
+    { signal, cache: "no-store" },
+  );
+  if (!response.ok) {
+    throw new Error(
+      await readFastApiError(response, "Could not estimate the engine download"),
+    );
+  }
+  return response.json();
+}
+
 export async function changeEngine(
   engine: string,
   operation: "install" | "cancel" | "remove" | "rollback",

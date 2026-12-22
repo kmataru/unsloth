@@ -135,6 +135,11 @@ async def remove_community_registry(source_id: str):
     await _change_community(source_id = source_id)
 
 
+@router.get("/{engine}/download-estimate", dependencies = [Depends(policy.require_owner)])
+async def download_estimate(engine: Engine):
+    return await asyncio.to_thread(engine_install.estimate_download, engine)
+
+
 @router.post("/{engine}/install", dependencies = [Depends(policy.require_owner)])
 async def install(engine: Engine, repair: bool = True):
     try:

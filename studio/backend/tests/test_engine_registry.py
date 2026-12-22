@@ -4,16 +4,19 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import threading
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import yaml
 
 from core.inference import (
+    engine_download_estimate,
     engine_install,
     engine_registry,
     engine_registry_recipes,
@@ -283,6 +286,112 @@ def test_registry_falls_back_to_last_valid_recipes_and_rejects_bad_edit(
     with pytest.raises(remote.RegistryUnavailable, match = "registry schema"):
         remote.change_community(url = "https://github.com/test/invalid")
     assert remote.catalog()["community"] == []
+
+
+@pytest.mark.parametrize("full_resolution", [True, False])
+def test_download_estimate_uses_wsl_recipe_without_running_it(monkeypatch, entry, full_resolution):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from routes import engines
+    from utils.account_context import AccountContext, run_as
+
+    entry["version"] = "1.2.3"
+    entry["variants"] = [{
+        "id": "windows-wsl",
+        "target": "wsl2",
+        "match": {"system": "Windows", "architecture": "x86_64", "gpu_platform": "cuda"},
+        "install": [
+            {"kind": "command", "argv": ["${uv}", "venv", "--python", "3.13", "${install_dir}/venv"]},
+            {
+                "kind": "command",
+                "argv": [
+                    "${uv}", "pip", "install", "--python", "${install_dir}/venv/bin/python",
+                    "--torch-backend=cu130", "sample-engine==${version}",
+                ],
+            },
+            {"kind": "command", "argv": ["sh", "-ec", "echo 'additional setup'"]},
+        ],
+    }]
+    recipe = engine_registry_recipes.RecipeEngine(engine_registry.EngineEntry.model_validate(entry))
+    monkeypatch.setitem(engine_install.SERVER_ENGINES, recipe.id, recipe)
+    monkeypatch.setattr(engine_install, "_uv_executable", lambda: "studio-uv")
+    monkeypatch.setattr(engine_install, "gpu_platform", lambda: "cuda")
+    monkeypatch.setattr(engine_install, "_driver_rows", lambda *_: [])
+    monkeypatch.setattr(engine_registry_recipes.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(engine_registry_recipes.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(wsl_host, "summary", lambda: {"distro": "Unsloth"})
+    calls = []
+
+    def resolve(argv, **kwargs):
+        calls.append(argv)
+        assert argv[:5] == ["studio-uv", "--no-config", "pip", "compile", "--format"]
+        assert argv[argv.index("--python-platform") + 1] == "x86_64-manylinux_2_39"
+        assert argv[argv.index("--torch-backend") + 1] == "cu130"
+        assert "--no-python-downloads" in argv and "--only-binary=:all:" in argv
+        assert kwargs["input"] == "sample-engine==1.2.3\n"
+        if not full_resolution and "--no-deps" not in argv:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        lock = '''
+[[packages]]
+wheels = [{ url = "https://files.pythonhosted.org/sample.whl", size = 1234 }]
+'''
+        if "--no-deps" not in argv:
+            lock += '''
+[[packages]]
+wheels = [{ url = "https://files.pythonhosted.org/dependency.whl", size = 567 }]
+'''
+        return SimpleNamespace(stdout = lock)
+
+    monkeypatch.setattr(engine_download_estimate.subprocess, "run", resolve)
+    app = FastAPI()
+    app.include_router(engines.router, prefix = "/api/engines")
+    app.dependency_overrides[engines.get_current_subject] = lambda: "test-account"
+    client = TestClient(app)
+    url = f"/api/engines/{recipe.id}/download-estimate"
+    assert run_as(AccountContext("viewer", "viewer"), client.get, url).status_code == 403
+    assert not calls
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.json() == {
+        "download_bytes": 1801 if full_resolution else 1234, "complete": False,
+    }
+    assert ["--no-deps" in command for command in calls] == (
+        [False] if full_resolution else [False, True]
+    )
+
+
+def test_download_estimate_prices_public_archive_and_skips_local_package(monkeypatch):
+    variant = engine_registry.RecipeVariant.model_validate({
+        "id": "native",
+        "install": [
+            {
+                "kind": "archive",
+                "url": "https://github.com/example/download/archive.tar.gz",
+                "format": "tar.gz",
+                "sha256": "a" * 64,
+            },
+            {"kind": "command", "argv": ["${uv}", "pip", "install", "${install_dir}/archive"]},
+        ],
+    })
+    requests = []
+
+    def send(request):
+        requests.append(request)
+        if request.url.host == "github.com":
+            return httpx.Response(302, headers = {"Location": "https://codeload.github.com/archive.tar.gz"})
+        return httpx.Response(200, headers = {"Content-Length": "8192"})
+
+    def unexpected_subprocess(*args, **kwargs):
+        pytest.fail("A local package must not be resolved before installation.")
+
+    client = httpx.Client(transport = httpx.MockTransport(send))
+    monkeypatch.setattr(engine_download_estimate.httpx, "Client", lambda **kwargs: client)
+    monkeypatch.setattr(engine_download_estimate.subprocess, "run", unexpected_subprocess)
+    assert engine_download_estimate.estimate_recipe(variant, "1.0", "uv", "cuda") == (8192, False)
+    assert [(request.method, request.url.host) for request in requests] == [
+        ("HEAD", "github.com"), ("HEAD", "codeload.github.com"),
+    ]
 
 
 def test_registry_management_routes_require_owner(monkeypatch, github_registries, tmp_path):
