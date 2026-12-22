@@ -796,6 +796,43 @@ def can_restore_recipe(engine: str, info: dict) -> bool:
     )
 
 
+def _can_update_recipe(engine, server, info, runtime) -> bool:
+    from .engine_registry_recipes import RecipeEngine
+
+    return bool(
+        info
+        and isinstance(server, RecipeEngine)
+        and isinstance(runtime, RecipeEngine)
+        and runtime.digest() != server.digest()
+        and not stale(info)
+        and built_for_this_gpu(engine, info)
+        and server.can_reuse_install(info, runtime, gpu_platform())
+    )
+
+
+def _store_recipe_update(engine, server, info) -> None:
+    receipt = {key: value for key, value in info.items() if key not in ("path", "guest_path")}
+    receipt.update(profile_digest = server.digest(), recipe_snapshot = server.recipe_snapshot())
+    _atomic_json(engine_root() / engine / "active.json", receipt)
+    _forget_priced_plans()
+    _update(engine, state = "success", phase = "ready", message = "Engine recipe updated")
+
+
+def update_recipe(engine: str) -> dict:
+    from .remote_engine_registries import registry_lock
+
+    with registry_lock, engine_lease(engine, exclusive = True):
+        server = SERVER_ENGINES.get(engine)
+        info = installed(engine)
+        runtime = installed_server(engine, info)
+        if not _can_update_recipe(engine, server, info, runtime):
+            raise RuntimeError("The installed files cannot be reused for this recipe. Refresh the engine list.")
+        if reason := support_reason(engine, server = server):
+            raise RuntimeError(reason)
+        _store_recipe_update(engine, server, info)
+    return status(engine)
+
+
 # Runs in the engine's interpreter, so it checks both layers as the engine imports them.
 _CHECK = r"""
 import importlib.metadata as metadata, json, re, sys
@@ -1383,6 +1420,7 @@ def status(engine: str) -> dict:
     source = server.registry_source if server is not None else None
     install_reason = support_reason(engine, wait = False)
     runtime = installed_server(engine, info) if info and source is not None else server
+    recipe_update = not current and not install_reason and _can_update_recipe(engine, server, info, runtime)
     run_options = getattr(runtime, "run_options", ())
     reason = (
         support_reason(engine, wait = False, server = runtime)
@@ -1413,7 +1451,8 @@ def status(engine: str) -> dict:
             info and source is not None and runtime is not None and not stale(info)
             and built_for_this_gpu(engine, info)
         ),
-        "update_available": bool(info and not current and not install_reason),
+        "update_available": bool(info and not current and not install_reason and not recipe_update),
+        "recipe_update_available": recipe_update,
         "install_unsupported_reason": install_reason,
         "restored": bool(
             info and info.get("restored") and not stale(info) and built_for_this_gpu(engine, info)
@@ -1432,7 +1471,7 @@ def status(engine: str) -> dict:
         "precisions": list(wanted["precisions"]),
         "platform": gpu_platform(),
         # Only priced while an install or update is on offer: the plan reads Studio's packages.
-        "download_bytes": None if current else _safe_download_bytes(engine),
+        "download_bytes": None if current or recipe_update else _safe_download_bytes(engine),
         "additional_disk_bytes": None,
         "job": job,
         **_host_status(engine, info),
@@ -1924,6 +1963,13 @@ def _install(
                 raise RuntimeError("No install recipe is available for this engine.")
             if reason := support_reason(engine, server = server):
                 raise RuntimeError(reason)
+            if not repair:
+                info = installed(engine)
+                runtime = installed_server(engine, info)
+                if _can_update_recipe(engine, server, info, runtime):
+                    _check_install_cancelled(engine, cancel)
+                    _store_recipe_update(engine, server, info)
+                    return
             _install_server(engine, cancel, server)
     except Exception as exc:
         from .wsl_host import Waiting

@@ -154,6 +154,15 @@ async def cancel(engine: Engine):
     return await asyncio.to_thread(engine_install.cancel_install, engine)
 
 
+@router.post("/{engine}/update-recipe", dependencies = [Depends(policy.require_owner)])
+async def update_recipe(engine: Engine):
+    try:
+        await asyncio.to_thread(_reap_crashed_engine)
+        return await asyncio.to_thread(engine_install.update_recipe, engine)
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
+
+
 @router.delete("/{engine}", dependencies = [Depends(policy.require_owner)])
 async def remove(engine: Engine):
     try:

@@ -551,7 +551,7 @@ def test_github_reads_only_the_default_branch_manifest(monkeypatch, status):
                 remote._download("test/community")
 
 
-def test_recipe_changes_require_installing_the_new_recipe(registry_file, entry, monkeypatch):
+def test_changed_recipe_requires_a_trusted_install_snapshot(registry_file, entry, monkeypatch):
     path = registry_file(entry)
     source = engine_registry.LocalRegistrySource(path)
     first = engine_registry.load_registry(source, set()).engines[entry["id"]]
@@ -568,6 +568,58 @@ def test_recipe_changes_require_installing_the_new_recipe(registry_file, entry, 
     monkeypatch.setitem(engine_install.SERVER_ENGINES, updated.id, updated)
     assert engine_install.can_restore_recipe(updated.id, {"profile_digest": updated.digest()})
     assert not engine_install.can_restore_recipe(updated.id, {"profile_digest": first.digest()})
+
+
+def test_recipe_only_update_keeps_environment_and_rollback(registry_file, entry, tmp_path, monkeypatch):
+    source = engine_registry.LocalRegistrySource(registry_file(entry))
+    engine = entry["id"]
+    original = engine_registry.load_registry(source, set()).engines[engine]
+    monkeypatch.setitem(engine_install.SERVER_ENGINES, engine, original)
+    monkeypatch.setitem(engine_install.ENGINE_NAMES, engine, original.name)
+    monkeypatch.setattr(engine_install, "engine_root", lambda: tmp_path)
+    monkeypatch.setattr(engine_install, "gpu_platform", lambda: "cuda")
+    monkeypatch.setattr(engine_install, "_record_manifest", lambda _: None)
+    monkeypatch.setattr(engine_install, "support_reason", lambda *_, **__: None)
+    monkeypatch.setattr(engine_install, "_jobs", {})
+    engine_install._install_server(engine, threading.Event(), original)
+    engine_install._install_server(engine, threading.Event(), original)
+    before = engine_install.installed(engine)
+    asset = Path(before["path"]) / "payload"
+    asset.write_bytes(b"already installed")
+
+    entry["run_options"] = [
+        {"id": "batch", "label": "Batch", "kind": "integer", "minimum": 1,
+         "args": ["--batch", "${value}"]},
+    ]
+    registry_file(entry)
+    latest = engine_registry.load_registry(source, set()).engines[engine]
+    monkeypatch.setitem(engine_install.SERVER_ENGINES, engine, latest)
+    row = engine_install.status(engine)
+    assert row["recipe_update_available"] and not row["update_available"]
+    assert row["run_options"] is None
+
+    with engine_install.engine_lease(engine):
+        with pytest.raises(RuntimeError, match = "running or being changed"):
+            engine_install.update_recipe(engine)
+    row = engine_install.update_recipe(engine)
+    assert row["current"] and not row["recipe_update_available"]
+    assert row["run_options"][0]["id"] == "batch"
+    after = engine_install.installed(engine)
+    assert after["directory"] == before["directory"]
+    assert after["previous"] == before["previous"]
+    assert asset.read_bytes() == b"already installed"
+
+    entry["variants"][0]["install"] = [
+        {"kind": "archive", "url": "https://example.com/new.zip", "format": "zip", "sha256": "a" * 64},
+    ]
+    registry_file(entry)
+    next_recipe = engine_registry.load_registry(source, set()).engines[engine]
+    monkeypatch.setitem(engine_install.SERVER_ENGINES, engine, next_recipe)
+    row = engine_install.status(engine)
+    assert row["update_available"] and not row["recipe_update_available"]
+    assert engine_install.installed_server(engine, after).digest() == latest.digest()
+    with pytest.raises(RuntimeError, match = "cannot be reused"):
+        engine_install.update_recipe(engine)
 
 
 def test_recipe_defines_readiness_and_context_fields(registry_file, entry):

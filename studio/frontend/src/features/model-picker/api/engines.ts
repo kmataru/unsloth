@@ -63,6 +63,7 @@ export interface EngineStatus {
   in_use: boolean;
   current: boolean;
   update_available?: boolean;
+  recipe_update_available?: boolean;
   installed_recipe_available?: boolean;
   install_unsupported_reason?: string | null;
   restored?: boolean;
@@ -300,7 +301,7 @@ export async function estimateEngineDownload(
 
 export async function changeEngine(
   engine: string,
-  operation: "install" | "cancel" | "remove" | "rollback",
+  operation: "install" | "update-recipe" | "cancel" | "remove" | "rollback",
   repair = false,
 ): Promise<void> {
   const path = operation === "remove" ? "" : `/${operation}`;

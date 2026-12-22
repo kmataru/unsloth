@@ -152,7 +152,7 @@ export function EngineInstall({
     confirm ||
     (centered && autoConfirm && canInstall && !engine.installed && !running);
   const action = async (
-    operation: "install" | "cancel" | "remove" | "rollback",
+    operation: "install" | "update-recipe" | "cancel" | "remove" | "rollback",
   ) => {
     setBusy(true);
     setError("");
@@ -225,11 +225,13 @@ export function EngineInstall({
                 size="sm"
                 variant="outline"
                 disabled={busy || !canInstall}
-                onClick={() => setConfirm(true)}
+                onClick={() => engine.recipe_update_available ? void action("update-recipe") : setConfirm(true)}
               >
                 {engine.installed
                   ? t(
-                      engine.current
+                      engine.recipe_update_available
+                        ? "managedEngines.updateRecipe"
+                        : engine.current
                         ? "managedEngines.repair"
                         : "managedEngines.update",
                     )
@@ -471,7 +473,9 @@ export function InferenceEnginesSection({
       }
       badge={<EngineStageBadge engine={engine.engine} label={engine.badge} />}
       description={engineNote(engine)}
-      below={engine.update_available ? (
+      below={engine.recipe_update_available ? (
+        <span className="text-xs font-medium text-primary">{t("managedEngines.recipeUpdateAvailable")}</span>
+      ) : engine.update_available ? (
         <span className="text-xs font-medium text-primary">
           {engine.installed_version === engine.version
             ? t("managedEngines.engineUpdateAvailable")
@@ -727,7 +731,9 @@ export function InferenceEnginePicker({
             />
           )}
           {selected.run_options_update_available && (
-            <p className="text-ui-12 text-muted-foreground">{t("managedEngines.updateRunOptions")}</p>
+            <p className="text-ui-12 text-muted-foreground">
+              {t(selected.recipe_update_available ? "managedEngines.updateRecipeRunOptions" : "managedEngines.updateRunOptions")}
+            </p>
           )}
           <EngineInstall
             key={selected.engine}

@@ -116,19 +116,25 @@ class RecipeEngine(ServerEngine):
 
         marker = directory / _RECIPE_MARKER
         if not marker.is_file():
-            _atomic_json(marker, self._entry.model_dump(mode = "json", exclude_unset = True))
+            _atomic_json(marker, self.recipe_snapshot())
+
+    def recipe_snapshot(self) -> dict:
+        return self._entry.model_dump(mode = "json", exclude_unset = True)
 
     def installed_recipe(self, info: dict) -> RecipeEngine | None:
         digest = info.get("profile_digest")
         if digest == self.digest():
             return self
         try:
-            with (Path(info["path"]) / _RECIPE_MARKER).open("rb") as recipe:
-                # The JSON snapshot can be larger than its YAML source after escaping.
-                data = recipe.read(8 * _MAX_REGISTRY_BYTES + 1)
-            if len(data) > 8 * _MAX_REGISTRY_BYTES:
-                return None
-            entry = EngineEntry.model_validate_json(data)
+            if "recipe_snapshot" in info:
+                entry = EngineEntry.model_validate(info["recipe_snapshot"])
+            else:
+                with (Path(info["path"]) / _RECIPE_MARKER).open("rb") as recipe:
+                    # The JSON snapshot can be larger than its YAML source after escaping.
+                    data = recipe.read(8 * _MAX_REGISTRY_BYTES + 1)
+                if len(data) > 8 * _MAX_REGISTRY_BYTES:
+                    return None
+                entry = EngineEntry.model_validate_json(data)
         except (OSError, ValueError, KeyError, TypeError):
             return None
         installed = RecipeEngine(entry)
@@ -137,6 +143,29 @@ class RecipeEngine(ServerEngine):
         installed.id = self.id
         installed.registry_source = self.registry_source
         return installed
+
+    def can_reuse_install(self, info: dict, prior: RecipeEngine, gpu: str) -> bool:
+        if self.version != prior.version or info.get("version") != self.version:
+            return False
+        try:
+            old_variant = prior.installed_variant(Path(info["path"]))
+            new_variant = self._variants[old_variant.id]
+        except (KeyError, ValueError, TypeError):
+            return False
+        if not (
+            old_variant.target == new_variant.target
+            and (new_variant.target == "wsl2") == (info.get("host") == "wsl")
+            and old_variant.match == new_variant.match
+            and old_variant.install == new_variant.install
+            and new_variant in self._host_variants(gpu)
+        ):
+            return False
+        if new_variant.match.requires_nvidia:
+            from .engine_install import _PENDING, _driver_rows
+
+            rows = _driver_rows(None, wait = False)
+            return rows is not _PENDING and _nvidia_matches(new_variant, rows or ())
+        return True
 
     def _host_variants(self, gpu_platform: str):
         system = platform.system()
