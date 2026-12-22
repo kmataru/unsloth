@@ -532,12 +532,17 @@ def test_community_registry_rejects_non_repository_urls(url):
 @pytest.mark.parametrize("status", [200, 302, 404])
 def test_github_reads_only_the_default_branch_manifest(monkeypatch, status):
     def handle(request):
-        assert str(request.url) == "https://raw.githubusercontent.com/test/community/HEAD/engines.yaml"
+        if request.url.host == "api.github.com":
+            assert request.url.path == "/repos/test/community"
+            return httpx.Response(200, json = {"default_branch": "registry/stable"})
+        assert str(request.url) == "https://raw.githubusercontent.com/test/community/refs/heads/registry/stable/engines.yaml"
         return httpx.Response(status, stream = httpx.ByteStream(b"schema_version: 2"), headers = {
             "Location": "https://example.test/other",
         })
 
     with httpx.Client(transport = httpx.MockTransport(handle)) as client:
+        remote._default_branch.cache_clear()
+        monkeypatch.setattr(remote.httpx, "get", client.get)
         monkeypatch.setattr(remote.httpx, "stream", client.stream)
         if status == 200:
             assert remote._download("test/community") == "schema_version: 2"

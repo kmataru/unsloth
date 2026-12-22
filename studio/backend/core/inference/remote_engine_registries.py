@@ -6,6 +6,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import hashlib
 import logging
 import os
@@ -13,6 +14,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import yaml
@@ -105,8 +107,27 @@ def _repository(url: str) -> str:
     return f"{owner}/{name}"
 
 
+@lru_cache(maxsize = _MAX_COMMUNITY_REGISTRIES + 1)
+def _default_branch(repository: str) -> str:
+    response = httpx.get(
+        f"https://api.github.com/repos/{repository}",
+        headers = {"Accept": "application/vnd.github+json"},
+        timeout = 5, follow_redirects = False,
+    )
+    response.raise_for_status()
+    branch = response.json()["default_branch"]
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("GitHub did not report a default branch.")
+    return branch
+
+
 def _download(repository: str) -> str:
-    url = f"https://raw.githubusercontent.com/{repository}/HEAD/engines.yaml"
+    # GitHub's raw HEAD alias can keep serving an older file after the default branch advances.
+    try:
+        ref = f"refs/heads/{quote(_default_branch(repository), safe = '/')}"
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        ref = "HEAD"
+    url = f"https://raw.githubusercontent.com/{repository}/{ref}/engines.yaml"
     limit = engine_registry._MAX_REGISTRY_BYTES
     try:
         with httpx.stream(
@@ -392,6 +413,8 @@ def refresh(*, force: bool = False) -> None:
     start()
     with registry_lock:
         if _check is None and (force or time.monotonic() - _checked_at >= _CHECK_INTERVAL):
+            if force:
+                _default_branch.cache_clear()
             _check = Future()
             threading.Thread(
                 target = _load_all, args = (tuple(_sources.values()), _check),
