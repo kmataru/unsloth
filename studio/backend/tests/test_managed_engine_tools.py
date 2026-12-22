@@ -335,6 +335,40 @@ def test_studio_loop_executes_and_replays_native_tool_calls(native, monkeypatch)
     assert api.active_generations.count() == 0
 
 
+def test_managed_web_search_results_are_budgeted_for_the_loaded_window(native, monkeypatch):
+    from core.inference import studio_tool_loop
+    from core.inference.tools import WEB_SEARCH_TOOL
+    from routes.managed_engine_chat import managed_tool_chat
+
+    backend, requests = native
+    backend._managed_engine._reply_cap_in_window = lambda messages, system, limit, params, tools: limit
+    budgets = []
+    oversized_result = "Weather forecast details. " * 2048
+
+    async def select_tools(*args, **kwargs):
+        return [WEB_SEARCH_TOOL]
+
+    def execute(name, arguments, *, result_budget_tokens = None, **kwargs):
+        assert name == "web_search"
+        budgets.append(result_budget_tokens)
+        if result_budget_tokens is None:
+            return oversized_result
+        return oversized_result[:result_budget_tokens]
+
+    monkeypatch.setattr(api, "_select_request_tools", select_tools)
+    monkeypatch.setattr(studio_tool_loop, "execute_tool", execute)
+    messages = [{"role": "user", "content": "What is the current weather?"}]
+    payload = route_test._request(enable_tools = True, max_tokens = 1024, messages = messages)
+    response = asyncio.run(
+        managed_tool_chat(payload, route_test._Request(), backend, messages, "", None)
+    )
+    assert len(budgets) == 1
+    assert 0 < budgets[0] < 4096 - 1024
+    replayed = next(message for message in requests[-1]["messages"] if message["role"] == "tool")
+    assert replayed["content"] == oversized_result[:budgets[0]]
+    assert json.loads(response.body)["choices"][0]["message"]["content"] == "3973"
+
+
 def test_non_stream_tool_loop_rejects_empty_provider_error(native, monkeypatch):
     from fastapi import HTTPException
     from routes import managed_engine_chat

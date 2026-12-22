@@ -62,6 +62,7 @@ class ManagedToolTransport:
         self._preserve_thinking = preserve_thinking
         self._message_fitter = message_fitter
         self._reply_cap = reply_cap
+        self.sent_messages = None
         # The tool loop keeps a turn's reasoning_content on the assistant message only when asked.
         self.preserves_reasoning = bool(engine.reasoning_parser and preserve_thinking)
 
@@ -116,6 +117,7 @@ class ManagedToolTransport:
             await self._reply_cap(body)
         if cancel_event.is_set():
             return
+        self.sent_messages = body["messages"]
         async with self.client.stream(
             "POST",
             self.engine.base_url + "/v1/chat/completions",
@@ -453,6 +455,9 @@ async def managed_tool_chat(
                 request_body.get("tools"),
             )
 
+    async def served_window():
+        return engine.context
+
     loaded_mcp_tools = ()
     if tools:
         from core.inference.tools import mcp_restored_names
@@ -501,6 +506,8 @@ async def managed_tool_chat(
                         promoted_image_parts = promoted_image_parts,
                         continue_final_message = continuing,
                         loaded_mcp_tools = loaded_mcp_tools,
+                        served_window = served_window,
+                        max_tokens = body.get("max_tokens"),
                     ),
                     policy = ToolLoopPolicy(
                         tools = tools,
