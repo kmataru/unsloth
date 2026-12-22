@@ -26946,6 +26946,13 @@ async def get_load_progress(current_subject: str = Depends(get_current_subject))
                     bytes_total = total,
                     fraction = min(1.0, done / total),
                 )
+            counter = getattr(managed, "load_counter", None)
+            if managed.phase == "loading_weights" and counter:
+                unit, done, total = counter
+                return LoadProgressResponse(
+                    phase = "loading_weights", unit = unit, units_loaded = done, units_total = total,
+                    fraction = done / total,
+                )
             return LoadProgressResponse(phase = managed.phase)
         llama_backend = loading[0].llama if loading else get_llama_cpp_backend()
         progress = llama_backend.load_progress()

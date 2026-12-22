@@ -3,6 +3,7 @@
 
 import { isDisplacedChatSelection } from "@/features/chat/lib/displaced-chat-model";
 import { modelErrorToast } from "@/lib/model-error-toast";
+import { useT } from "@/i18n";
 import {
   engineDisplayName,
   engineForModel,
@@ -964,6 +965,7 @@ function pickOf(info: {
 }
 
 export function useChatModelRuntime() {
+  const t = useT();
   const checkpoint = useChatRuntimeStore((state) => state.params.checkpoint);
   const models = useChatRuntimeStore((state) => state.models);
   const loras = useChatRuntimeStore((state) => state.loras);
@@ -3561,6 +3563,27 @@ export function useChatModelRuntime() {
               return;
             }
             if (showEngineDownload(prog)) return;
+            if (
+              prog.phase === "loading_weights" && prog.unit &&
+              prog.units_loaded != null && prog.units_total != null && prog.units_total > 0
+            ) {
+              const label = t(
+                prog.unit === "shards" ? "managedEngines.shardsLoaded"
+                  : prog.unit === "host_layers" ? "managedEngines.hostLayersLoaded"
+                    : "managedEngines.layersLoaded",
+                { loaded: prog.units_loaded, total: prog.units_total },
+              );
+              const pct = Math.min(99, Math.round(prog.fraction * 100));
+              if (loadToastDismissedRef.current) {
+                setLoadProgress({ percent: pct, label, phase: "starting" });
+              } else {
+                toast(null, {
+                  id: toastId,
+                  ...modelLoadToastOptions(renderLoadDescription("Starting model…", "Loading model weights.", pct, label)),
+                });
+              }
+              return;
+            }
             if ((managedLoad || engineSwitched || engineLoad) && prog.bytes_total <= 0) {
               const label = prog.phase === "warming_up"
                 ? "Warming up inference kernels. The first load can take several minutes."
@@ -3815,6 +3838,7 @@ export function useChatModelRuntime() {
       setLastModelLoadError,
       setFailedModelLoad,
       setParams,
+      t,
     ],
   );
 

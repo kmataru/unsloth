@@ -2603,6 +2603,9 @@ class LoadProgressResponse(BaseModel):
         description = "Total bytes across all GGUF shards for the active model.",
     )
     fraction: float = Field(0.0, description = "bytes_loaded / bytes_total, clamped to 0..1.")
+    units_loaded: int | None = None
+    units_total: int | None = None
+    unit: Literal["layers", "shards", "host_layers"] | None = None
     warning: Optional[str] = Field(
         None,
         description = (

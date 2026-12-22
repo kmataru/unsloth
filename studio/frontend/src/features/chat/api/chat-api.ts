@@ -782,6 +782,9 @@ export interface LoadProgressResponse {
   bytes_loaded: number;
   bytes_total: number;
   fraction: number;
+  units_loaded?: number | null;
+  units_total?: number | null;
+  unit?: "layers" | "shards" | "host_layers" | null;
   /** Advisory recorded before the launch (Windows GPU commit), shown while the load runs. */
   warning?: string | null;
 }

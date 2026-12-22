@@ -853,6 +853,23 @@ _MAMBA_SEQ_LIMIT = re.compile(
     r"max_num_seqs \((\d+)\) exceeds available Mamba cache blocks \((\d+)\)"
 )
 
+_LOAD_COUNTERS = (
+    ("host_layers", re.compile(r"\bmoe-host\s+(\d{1,7})\s*/\s*(\d{1,7})\s+layers backed in pinned host RAM\b", re.I)),
+    ("shards", re.compile(r"\bloading (?:safetensors )?(?:checkpoint|weight) shards?\b[^\r\n]*?\b(\d{1,7})\s*/\s*(\d{1,7})\b", re.I)),
+    ("layers", re.compile(r"\b(?:loading|loaded) (?:layer\s+)?(\d{1,7})\s*/\s*(\d{1,7})\s*layers?\b", re.I)),
+    ("layers", re.compile(r"\bloading (?:model )?layers?\b[^\r\n]*?\b(\d{1,7})\s*/\s*(\d{1,7})\b", re.I)),
+    ("layers", re.compile(r"\bloading (?:model )?weights\b[^\r\n]*?\b(\d{1,7})\s*/\s*(\d{1,7})\s+layers\b", re.I)),
+)
+
+
+def _read_load_counter(line: str) -> tuple[str, int, int] | None:
+    for unit, pattern in _LOAD_COUNTERS:
+        if match := pattern.search(line):
+            done, total = map(int, match.groups())
+            if 0 <= done <= total and total > 0:
+                return unit, done, total
+    return None
+
 
 # Per launch config, so a reload skips the failing first launch.
 _SEQ_LIMITS: dict[tuple, int] = {}
@@ -990,6 +1007,7 @@ class ManagedEngine:
         self.context = 0
         self.phase = "starting"
         self.download_bytes = None
+        self.load_counter = None
         self._cancel = threading.Event()
         self._lock = threading.RLock()
         self._lease = None
@@ -1127,6 +1145,7 @@ class ManagedEngine:
             ):
                 raise RuntimeError("Model load cancelled")
             capture_logs = self.engine in MANAGED_ENGINE_LOG_FAMILIES
+            self.load_counter = None
             attempt_log = ManagedEngineLog.open(self.engine) if capture_logs else None
             self._attempt_log = attempt_log
             secrets_to_redact = (self.key,)
@@ -1636,6 +1655,15 @@ class ManagedEngine:
             except Exception:
                 # A failed scrub must never publish the raw line or stop draining the child.
                 continue
+            if self.phase != "ready":
+                if self.phase == "warming_up":
+                    self.load_counter = None
+                elif counter := _read_load_counter(clean):
+                    previous = self.load_counter
+                    if previous is None or (counter[0], counter[2]) != (previous[0], previous[2]) or counter[1] >= previous[1]:
+                        self.load_counter = counter
+                    self.download_bytes = None
+                    self.phase = "loading_weights"
             self._tail.append(clean.strip()[-1000:])
             if attempt_log is not None:
                 attempt_log.write_redacted(clean)
