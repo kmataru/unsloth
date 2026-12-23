@@ -3,6 +3,10 @@
 
 import { Button } from "@/components/ui/button";
 import { LlamaUpdateChangelogPanel } from "@/components/update/llama-update-changelog-panel";
+import {
+  STACKED_UPDATE_BANNER_WIDTH,
+  UPDATE_BANNER_SURFACE,
+} from "@/components/update/update-banner-surface";
 import { resyncInferenceStatusAfterServerModelChange } from "@/features/chat/hooks/resync-inference-status-lazy";
 // eslint-disable-next-line no-restricted-imports -- The hub index would put the Hub pages in the startup bundle.
 import { formatBytes } from "@/features/hub/lib/format";
@@ -500,7 +504,7 @@ export function LlamaUpdateBanner({
         positioned
           ? "fixed bottom-4 right-4 z-[9998] w-[calc(100vw-2rem)] max-w-[calc(448px*var(--ui-space-scale,1))]"
           : cn(
-              "pointer-events-auto flex w-[calc(100vw-2rem)] max-w-[calc(448px*var(--ui-space-scale,1))] flex-col",
+              STACKED_UPDATE_BANNER_WIDTH,
               // the desktop floor plus 22px for the details toggle; each bundled row adds one text-xs line.
               changelogPanelOpen
                 ? "min-h-[calc(117px+(115px+18px*var(--llama-update-extra-rows,0))*var(--ui-font-scale,1))] max-[383px]:min-h-[calc(24px+(246px+18px*var(--llama-update-extra-rows,0))*var(--ui-font-scale,1))]"
@@ -515,7 +519,10 @@ export function LlamaUpdateBanner({
       data-testid="llama-update-banner"
     >
       {/* fill the height floor even when the changelog content is short. */}
-      <div className="toast-surface relative flex max-h-[calc(100dvh_-_2rem_-_var(--studio-window-chrome-top,0px))] min-h-0 grow flex-col overflow-hidden rounded-2xl bg-white px-5 pb-4 pt-5 shadow-[0_2px_8px_-2px_rgba(0,0,0,0.16)] dark:bg-card dark:shadow-[0_8px_28px_-6px_var(--background)]">
+      <div className={cn(
+        UPDATE_BANNER_SURFACE,
+        "max-h-[calc(100dvh_-_2rem_-_var(--studio-window-chrome-top,0px))] min-h-0 grow overflow-hidden",
+      )}>
         {/* Hides the card until the app is reopened, the same skip What's new offers. */}
         {applying ? null : (
           <button

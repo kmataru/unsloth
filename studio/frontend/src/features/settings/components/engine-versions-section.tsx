@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { useIsAccountOwner } from "@/features/auth";
 import { resyncInferenceStatusAfterServerModelChange } from "@/features/chat";
+import { listEngineCatalog } from "@/features/model-picker/api/engines";
 import { npuEngineVersions, useNpuStatus } from "@/features/npu";
 import { useHardwareInfo } from "@/hooks/use-hardware-info";
 import {
@@ -44,6 +45,7 @@ export function EngineVersionsSection({
   }, [onStatusChange, status]);
   const [checking, setChecking] = useState(false);
   const [checkFailed, setCheckFailed] = useState(false);
+  const [registryCheckFailed, setRegistryCheckFailed] = useState(false);
   const [npuStatus] = useNpuStatus();
   const npu = npuEngineVersions(npuStatus);
   const npuRows: EngineRow[] = npu
@@ -108,9 +110,21 @@ export function EngineVersionsSection({
 
   async function handleCheck() {
     setChecking(true);
-    const next = await refresh();
+    const [bundled, registry] = await Promise.allSettled([
+      refresh(),
+      listEngineCatalog(true),
+    ]);
     setChecking(false);
-    setCheckFailed(next == null);
+    setCheckFailed(bundled.status === "rejected" || bundled.value == null);
+    if (registry.status === "rejected") {
+      setRegistryCheckFailed(true);
+    } else {
+      const { local_folders = [], official, community } = registry.value.registries;
+      setRegistryCheckFailed(
+        [official, ...community, ...local_folders].map(({ status }) => status)
+          .some((status) => status === "error" || status === "cached"),
+      );
+    }
   }
 
   async function handleUpdate() {
@@ -178,6 +192,11 @@ export function EngineVersionsSection({
       <SettingsRow
         label={t("settings.about.engines.updatesLabel")}
         description={summary}
+        below={registryCheckFailed && !checking ? (
+          <p role="status" className="text-xs text-muted-foreground">
+            {t("managedEngines.registryCheckFailed")}
+          </p>
+        ) : null}
       >
         <div className="flex items-center gap-2">
           <Button

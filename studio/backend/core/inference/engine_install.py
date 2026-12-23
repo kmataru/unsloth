@@ -26,7 +26,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 PRECISIONS = ("auto", "bf16", "fp16", "int4", "int8", "fp8")
-from .engine_specs import INSTALLED_MARKER, SERVER_ENGINES, engine_names
+from .engine_specs import INSTALLED_MARKER, SERVER_ENGINES, STACK_ENGINES, ServerEngine, engine_names
 from .engine_strata import (
     FULL_INSTALL_REQUIRED as STRATA_FULL_INSTALL_REQUIRED,
     has_install_model_data,
@@ -343,8 +343,9 @@ def requirements(engine: str) -> Path:
 
 
 def profile_digest(engine: str) -> str:
-    if engine in SERVER_ENGINES:
-        return SERVER_ENGINES[engine].digest()
+    server = SERVER_ENGINES.get(engine)
+    if server is not None:
+        return server.digest()
     return hashlib.sha256(requirements(engine).read_bytes()).hexdigest()
 
 
@@ -772,6 +773,66 @@ def _current_install(engine: str, info: dict | None) -> bool:
     return bool(info and info.get("profile_digest") == profile_digest(engine) and not stale(info))
 
 
+def installed_server(engine: str, info: dict | None) -> ServerEngine | None:
+    from .engine_registry_recipes import RecipeEngine
+
+    server = SERVER_ENGINES.get(engine)
+    if not isinstance(server, RecipeEngine) or info is None:
+        return server
+    directory = info.get("directory")
+    if "path" not in info and isinstance(directory, str) and (
+        directory.startswith("env-") and Path(directory).name == directory
+    ):
+        path = engine_root() / engine / directory
+        if not path.is_symlink():
+            info = {**info, "path": str(path)}
+    return server.installed_recipe(info)
+
+
+def can_restore_recipe(engine: str, info: dict) -> bool:
+    server = SERVER_ENGINES.get(engine)
+    return server is None or not server.requires_recipe_match or (
+        installed_server(engine, info) is not None and not stale(info)
+    )
+
+
+def _can_update_recipe(engine, server, info, runtime) -> bool:
+    from .engine_registry_recipes import RecipeEngine
+
+    return bool(
+        info
+        and isinstance(server, RecipeEngine)
+        and isinstance(runtime, RecipeEngine)
+        and runtime.digest() != server.digest()
+        and not stale(info)
+        and built_for_this_gpu(engine, info)
+        and server.can_reuse_install(info, runtime, gpu_platform())
+    )
+
+
+def _store_recipe_update(engine, server, info) -> None:
+    receipt = {key: value for key, value in info.items() if key not in ("path", "guest_path")}
+    receipt.update(profile_digest = server.digest(), recipe_snapshot = server.recipe_snapshot())
+    _atomic_json(engine_root() / engine / "active.json", receipt)
+    _forget_priced_plans()
+    _update(engine, state = "success", phase = "ready", message = "Engine recipe updated")
+
+
+def update_recipe(engine: str) -> dict:
+    from .remote_engine_registries import registry_lock
+
+    with registry_lock, engine_lease(engine, exclusive = True):
+        server = SERVER_ENGINES.get(engine)
+        info = installed(engine)
+        runtime = installed_server(engine, info)
+        if not _can_update_recipe(engine, server, info, runtime):
+            raise RuntimeError("The installed files cannot be reused for this recipe. Refresh the engine list.")
+        if reason := support_reason(engine, server = server):
+            raise RuntimeError(reason)
+        _store_recipe_update(engine, server, info)
+    return status(engine)
+
+
 # Runs in the engine's interpreter, so it checks both layers as the engine imports them.
 _CHECK = r"""
 import importlib.metadata as metadata, json, re, sys
@@ -885,21 +946,31 @@ def support_reason(
     gpu_id: int | None = None,
     *,
     wait: bool = True,
+    server: ServerEngine | None = None,
 ) -> str | None:
     from . import wsl_host
+    from .engine_registry_recipes import RecipeEngine
 
-    if engine in SERVER_ENGINES:
-        server = SERVER_ENGINES[engine]
+    server = server or SERVER_ENGINES.get(engine)
+    if server is not None:
         gpu = gpu_platform()
         reason = server.support_reason(gpu)
         if reason:
             return reason
-        if gpu == "cuda":
-            rows = _driver_rows(gpu_id, wait = wait)
+        rows = ()
+        if gpu == "cuda" and server.uses_selected_gpus:
+            rows = _driver_rows(gpu_id, wait = wait) or ()
             if rows is _PENDING:
                 return "Checking for a supported NVIDIA GPU."
             if not rows:
                 return f"{server.name} requires an NVIDIA GPU."
+            reason = server.nvidia_support_reason(rows)
+            if reason:
+                return reason
+        if isinstance(server, RecipeEngine):
+            variant = server.select_variant(gpu, rows)
+            if variant and variant.target == "wsl2":
+                return wsl_host.support_reason()
         return server.install_reason()
     if wsl_host.active():
         # WSL itself is not a prerequisite: installing the engine sets it up.
@@ -1176,7 +1247,8 @@ def engine_lease(
     wait: float = 1.0,
 ):
     """``wait=0`` for status probes: real takers retry so a probe's instant hold never fails them."""
-    profile(engine)
+    if engine not in PROFILES and engine not in SERVER_ENGINES:
+        raise RuntimeError("The selected engine is no longer available.")
     lock, unlock = _file_lock()
 
     root = engine_root()
@@ -1194,6 +1266,8 @@ def engine_lease(
                     ) from None
                 time.sleep(0.05)
         try:
+            if engine not in PROFILES and engine not in SERVER_ENGINES:
+                raise RuntimeError("The selected engine is no longer available.")
             yield
         finally:
             unlock(handle)
@@ -1268,14 +1342,51 @@ def installed(engine: str) -> dict | None:
         if info.get("host") == "wsl":
             # Lives in the distro; checking it would boot WSL on every status poll, so the load checks.
             from .wsl_host import GUEST_ROOT
-            return {**info, "path": f"{GUEST_ROOT}/engines/{engine}/{directory}"}
+            guest_path = f"{GUEST_ROOT}/engines/{engine}/{directory}"
+            if engine not in SERVER_ENGINES:
+                return {**info, "path": guest_path}
+            receipt = root / directory
+            if receipt.is_symlink():
+                return None
+            if (receipt / INSTALLED_MARKER).is_file():
+                return {**info, "path": str(receipt), "guest_path": guest_path}
+            # The old stack installer recorded the guest install directly in active.json.
+            # Report it without booting WSL or treating it as a recipe-built install.
+            if engine in STACK_ENGINES and info.get("distro"):
+                return {**info, "path": guest_path}
+            return None
         path = root / directory
         entry = path / (INSTALLED_MARKER if engine in SERVER_ENGINES else "bin/python")
-        if path.is_symlink() or not entry.is_file():
+        if path.is_symlink() or (
+            not entry.is_file() and not (engine in STACK_ENGINES and (path / "bin/python").is_file())
+        ):
             return None
         return {**info, "path": str(path)}
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def _logo_url(logo: str | None, source) -> str | None:
+    """Resolve a registry logo filename to a URL the frontend can render.
+
+    Local registries serve the file from <registry_dir>/logos/<name>; GitHub
+    registries expose it as a raw file in their repository (no proxy needed).
+    """
+    if not logo or source is None:
+        return None
+    from urllib.parse import quote
+    if source.is_local:
+        return f"/api/engines/logo/{source.id}/{quote(logo)}"
+    repo = (getattr(source, "name", "") or "").strip()
+    if "/" in repo and not repo.lower().startswith("local"):
+        return f"https://raw.githubusercontent.com/{repo}/HEAD/logos/{quote(logo)}"
+    return None
+
+
+def _capabilities_of(engine) -> dict:
+    """Serialize a recipe's declared capabilities for the frontend; empty if none."""
+    caps = getattr(engine, "capabilities", None)
+    return caps.model_dump() if caps is not None else {}
 
 
 def status(engine: str) -> dict:
@@ -1306,18 +1417,46 @@ def status(engine: str) -> dict:
             pass
     wanted = profile(engine)
     server = SERVER_ENGINES.get(engine)
-    reason = support_reason(engine, wait = False)
+    source = server.registry_source if server is not None else None
+    install_reason = support_reason(engine, wait = False)
+    runtime = installed_server(engine, info) if info and source is not None else server
+    recipe_update = not current and not install_reason and _can_update_recipe(engine, server, info, runtime)
+    run_options = getattr(runtime, "run_options", ())
+    reason = (
+        support_reason(engine, wait = False, server = runtime)
+        if runtime is not None and runtime is not server
+        else install_reason
+    )
     return {
         "engine": engine,
         "name": ENGINE_NAMES[engine],
-        "formats": list(server.formats) if server is not None else ["safetensors"],
+        "badge": server.badge if server is not None else None,
+        "logo": getattr(server, "logo", None) if server is not None else None,
+        "logo_url": _logo_url(getattr(server, "logo", None), source),
+        "capabilities": _capabilities_of(runtime or server),
+        "run_options": [option.model_dump(exclude = {"args"}) for option in run_options] or None,
+        "run_options_update_available": bool(
+            info and not current and getattr(server, "run_options", ()) != run_options
+        ),
+        "single_gpu": bool(getattr(runtime or server, "single_gpu", False)),
+        "uses_selected_gpus": bool(getattr(runtime or server, "uses_selected_gpus", True)),
+        "registry_source": {"id": source.id, "name": source.name} if source is not None else None,
+        "formats": list((runtime or server).formats) if server is not None else ["safetensors"],
         "version": wanted["version"],
         "installed_version": info.get("version") if info else None,
         "installed": info is not None,
         "in_use": in_use,
         "current": current,
+        "installed_recipe_available": bool(
+            info and source is not None and runtime is not None and not stale(info)
+            and built_for_this_gpu(engine, info)
+        ),
+        "update_available": bool(info and not current and not install_reason and not recipe_update),
+        "recipe_update_available": recipe_update,
+        "install_unsupported_reason": install_reason,
         "restored": bool(
             info and info.get("restored") and not stale(info) and built_for_this_gpu(engine, info)
+            and can_restore_recipe(engine, info)
         ),
         "shared": bool(info and info.get("shared")),
         "can_rollback": bool(
@@ -1325,23 +1464,35 @@ def status(engine: str) -> dict:
             and isinstance(info.get("previous"), dict)
             and not stale(info["previous"])
             and built_for_this_gpu(engine, info["previous"])
+            and can_restore_recipe(engine, info["previous"])
         ),
         "unsupported_reason": reason,
         "requires_full_install": engine == "strata" and reason == STRATA_FULL_INSTALL_REQUIRED,
         "precisions": list(wanted["precisions"]),
         "platform": gpu_platform(),
         # Only priced while an install or update is on offer: the plan reads Studio's packages.
-        "download_bytes": None if current else _safe_download_bytes(engine),
+        "download_bytes": None if current or recipe_update else _safe_download_bytes(engine),
         "additional_disk_bytes": None,
         "job": job,
-        **_host_status(engine),
+        **_host_status(engine, info),
     }
 
 
-def _host_status(engine: str) -> dict:
+def _host_status(engine: str, info: dict | None = None) -> dict:
     from . import wsl_host
-    if engine not in SERVER_ENGINES and wsl_host.active():
+    from .engine_registry_recipes import RecipeEngine
+
+    if not wsl_host.active():
+        return {"host": "local"}
+    server = SERVER_ENGINES.get(engine)
+    if server is None or (info and info.get("host") == "wsl"):
         return {"host": "wsl", "wsl": wsl_host.summary()}
+    if isinstance(server, RecipeEngine) and server.offers_wsl():
+        gpu = gpu_platform()
+        rows = _driver_rows(None, wait = False) if gpu == "cuda" and server.uses_selected_gpus else ()
+        variant = server.select_variant(gpu, () if rows is _PENDING else rows or ())
+        if variant and variant.target == "wsl2":
+            return {"host": "wsl", "wsl": wsl_host.summary()}
     return {"host": "local"}
 
 
@@ -1350,6 +1501,25 @@ def _safe_download_bytes(engine: str) -> int | None:
         return download_bytes(engine)
     except Exception:
         return None
+
+
+def estimate_download(engine: str) -> dict:
+    """Resolve download metadata only when the owner opens install confirmation."""
+    from .engine_download_estimate import estimate_recipe
+    from .engine_registry_recipes import RecipeEngine
+
+    server = SERVER_ENGINES.get(engine)
+    if isinstance(server, RecipeEngine):
+        gpu = gpu_platform()
+        variant = _select_recipe_variant(server, gpu)
+        size, complete = (
+            estimate_recipe(variant, server.version, _uv_executable(), gpu)
+            if variant else (None, False)
+        )
+    else:
+        size = _safe_download_bytes(engine)
+        complete = size is not None
+    return {"download_bytes": size, "complete": complete}
 
 
 def _update(engine: str, **values) -> None:
@@ -1757,7 +1927,7 @@ def _activate_install(engine: str, root: Path, directory: str, info: dict) -> tu
             "previous": {
                 key: value
                 for key, value in prior.items()
-                if key not in ("path", "previous", "previous_directory")
+                if key not in ("path", "guest_path", "previous", "previous_directory")
             }
             if prior
             else None,
@@ -1780,123 +1950,27 @@ def _install(
     lease = None,
     *,
     repair: bool = True,
+    server: ServerEngine | None = None,
 ) -> None:
-    destination = None
     try:
         with nullcontext() if lease is not None else engine_lease(engine, exclusive = True):
             if not repair and _current_install(engine, installed(engine)):
                 _update(engine, state = "success", phase = "ready", message = "Engine installed")
                 return
             _update(engine, state = "running", phase = "creating", message = "Preparing installation")
-            reason = support_reason(engine)
-            if reason:
+            server = server or SERVER_ENGINES.get(engine)
+            if server is None or not server.managed:
+                raise RuntimeError("No install recipe is available for this engine.")
+            if reason := support_reason(engine, server = server):
                 raise RuntimeError(reason)
-            from . import wsl_host
-
-            if engine in SERVER_ENGINES:
-                _install_server(engine, cancel)
-                return
-            if wsl_host.active():
-                _install_wsl(engine, cancel)
-                return
-            uv = _uv_executable()
-            if uv is None:
-                raise RuntimeError("uv is unavailable. Repair the Unsloth installation and retry.")
-            root = engine_root() / engine
-            if root.is_symlink():
-                raise RuntimeError("Engine directory must not be a symbolic link.")
-            root.mkdir(parents = True, exist_ok = True)
-            digest = profile_digest(engine)
-            destination = root / ("env-" + uuid.uuid4().hex)
-            plan = install_plan(engine)
-            _update(
-                engine,
-                phase = "creating",
-                message = "Preparing an engine environment on Unsloth's PyTorch"
-                if plan["shared"]
-                else "Preparing an isolated Python environment",
-            )
-            _run(engine, [uv, "venv", *_venv_python_args(engine), str(destination)], cancel)
-            python = str(destination / "bin" / "python")
-            packages = destination / "engine-requirements.txt"
-            packages.write_text(plan["requirements"], encoding = "utf-8")
-            _update(
-                engine, phase = "installing", message = "Downloading and installing engine packages"
-            )
-            _run(
-                engine,
-                [
-                    uv,
-                    "pip",
-                    "sync",
-                    "--python",
-                    python,
-                    "--link-mode",
-                    package_link_mode(destination),
-                    "--require-hashes",
-                    *_build_arguments(engine),
-                    *_index_arguments(engine),
-                    str(packages),
-                ],
-                cancel,
-            )
-            if plan["shared"]:
-                # Appended after the engine's own site-packages, so its pins win.
-                site = (
-                    destination / "lib" / "python{}.{}".format(*_python(engine)) / "site-packages"
-                )
-                (site / f"{_BASE_MODULE}.py").write_text(
-                    _STUDIO_BASE_SOURCE.format(paths = _studio_site()), encoding = "utf-8"
-                )
-                (site / _BASE_PTH).write_text(f"import {_BASE_MODULE}\n", encoding = "utf-8")
-            if profile(engine)["platform"] == "cuda":
-                link_cuda_home(destination, plan["shared"])
-            kernels = _install_flashinfer_kernels(engine, uv, python, destination, cancel)
-            _update(engine, phase = "checking", message = "Checking the installed engine")
-            _run(
-                engine,
-                [
-                    python,
-                    "-I",
-                    "-c",
-                    _CHECK,
-                    str(requirements(engine)),
-                    ",".join(profile(engine).get("omit", ())),
-                    profile(engine)["cuda"] or "",
-                    json.dumps(plan["provided"]),
-                    ",".join(profile(engine).get("overrides", ())),
-                ],
-                cancel,
-            )
-            _run(engine, [python, "-I", "-c", _smoke_source(engine)], cancel)
-            from .engine_adapters import ADAPTERS
-
-            module = ADAPTERS[engine].module
-            _run(engine, [python, "-I", "-m", module, "--help"], cancel)
-            _check_install_cancelled(engine, cancel)
-            if profile_digest(engine) != digest:
-                raise RuntimeError(
-                    "Unsloth's engine profile changed during installation. Retry to use the updated profile."
-                )
-            keep = _activate_install(
-                engine,
-                root,
-                destination.name,
-                {
-                    "version": profile(engine)["version"],
-                    "profile_digest": digest,
-                    "shared": plan["shared"],
-                    "platform": profile(engine)["platform"],
-                    "python": platform.python_version(),
-                    "provided": plan["provided"],
-                    **({"flashinfer_kernels": True} if kernels else {}),
-                    "studio_prefix": sys.prefix,
-                },
-            )
-            destination = None
-            _prune_native_installs(root, keep)
-            _record_manifest(engine)
-            _update(engine, state = "success", phase = "ready", message = "Engine installed")
+            if not repair:
+                info = installed(engine)
+                runtime = installed_server(engine, info)
+                if _can_update_recipe(engine, server, info, runtime):
+                    _check_install_cancelled(engine, cancel)
+                    _store_recipe_update(engine, server, info)
+                    return
+            _install_server(engine, cancel, server)
     except Exception as exc:
         from .wsl_host import Waiting
         _update(
@@ -1910,19 +1984,26 @@ def _install(
             message = str(exc),
         )
     finally:
-        if destination is not None:
-            shutil.rmtree(destination, ignore_errors = True)
         if lease is not None:
             lease.__exit__(None, None, None)
 
 
-def _install_server(engine: str, cancel: threading.Event) -> None:
-    server = SERVER_ENGINES[engine]
+def _select_recipe_variant(server: ServerEngine, gpu: str):
+    rows = (_driver_rows(None) or ()) if gpu == "cuda" and server.uses_selected_gpus else ()
+    return server.select_variant(gpu, rows)
+
+
+def _install_server(engine: str, cancel: threading.Event, server: ServerEngine) -> None:
+    from .engine_registry_recipes import RecipeEngine
+
     root = engine_root() / engine
     if root.is_symlink():
         raise RuntimeError("Engine directory must not be a symbolic link.")
     root.mkdir(parents = True, exist_ok = True)
+    prior = installed(engine)
     destination = root / ("env-" + uuid.uuid4().hex)
+    guest_dir = None
+    gpu = gpu_platform()
     try:
         destination.mkdir()
 
@@ -1938,7 +2019,16 @@ def _install_server(engine: str, cancel: threading.Event) -> None:
             _update(engine, phase = phase, message = message)
 
         progress("installing", f"Installing {server.name}")
-        server.install(destination, run, progress)
+        if isinstance(server, RecipeEngine):
+            variant = _select_recipe_variant(server, gpu)
+            if variant is None:
+                raise RuntimeError(f"No {server.name} install recipe matches this host.")
+            if variant.target == "wsl2":
+                guest_dir = _install_recipe_in_guest(server, variant, destination, gpu, cancel, progress)
+            else:
+                server.install(destination, run, progress, variant = variant)
+        else:
+            server.install(destination, run, progress)
         _check_install_cancelled(engine, cancel)
         (destination / INSTALLED_MARKER).write_text(server.version, encoding = "utf-8")
         keep = _activate_install(
@@ -1949,12 +2039,17 @@ def _install_server(engine: str, cancel: threading.Event) -> None:
                 "version": server.version,
                 "profile_digest": server.digest(),
                 "shared": False,
-                "platform": gpu_platform(),
+                "platform": gpu,
+                **({"host": "wsl"} if guest_dir is not None else {}),
             },
         )
     except BaseException:
+        if guest_dir is not None:
+            _remove_guest_install(guest_dir)
         shutil.rmtree(destination, ignore_errors = True)
         raise
+    if guest_dir is not None or _has_wsl_install(prior):
+        _prune_wsl_installs(engine, keep)
     _prune_native_installs(root, keep)
     _record_manifest(engine)
     _update(engine, state = "success", phase = "ready", message = "Engine installed")
@@ -1994,6 +2089,81 @@ print(json.dumps({
 _PROXIES = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy")
 
 
+def _wsl_install_environment(gpu: str) -> dict[str, str]:
+    from . import wsl_host
+
+    return {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PYTHONNOUSERSITE": "1",
+        "UV_CACHE_DIR": f"{wsl_host.GUEST_ROOT}/uv-cache",
+        "UV_PYTHON_INSTALL_DIR": f"{wsl_host.GUEST_ROOT}/python",
+        "UV_NO_CONFIG": "1",
+        "UV_CONCURRENT_DOWNLOADS": "4",
+        "UV_HTTP_RETRIES": "5",
+        "UV_LINK_MODE": "hardlink",
+        "DEBIAN_FRONTEND": "noninteractive",
+        **(wsl_host.rocm_environment() if gpu == "rocm" else {}),
+    }
+
+
+def _remove_guest_install(directory: str) -> None:
+    from . import wsl_host
+
+    try:
+        wsl_host.guest(["rm", "-rf", directory])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+
+
+def _prune_wsl_installs(engine: str, keep: tuple[str, ...]) -> None:
+    from . import wsl_host
+
+    try:
+        wsl_host.guest(
+            ["find", f"{wsl_host.GUEST_ROOT}/engines/{engine}", "-mindepth", "1", "-maxdepth", "1", "-name", "env-*"]
+            + [arg for name in keep for arg in ("!", "-name", name)]
+            + ["-exec", "rm", "-rf", "{}", "+"]
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+
+
+def _install_recipe_in_guest(server, variant, receipt, gpu, cancel, progress) -> str:
+    from . import wsl_host
+
+    engine = server.id
+    directory = f"{wsl_host.GUEST_ROOT}/engines/{engine}/{receipt.name}"
+    activity = lambda text: _update(engine, activity = text)
+    progress("preparing_wsl", "Setting up the Unsloth WSL environment")
+    wsl_host.prepare(activity, cancel, gpu)
+    _check_install_cancelled(engine, cancel)
+    wsl_host.prepare_recipe_runner()
+    base_env = _wsl_install_environment(gpu)
+    secrets = {key: os.environ[key] for key in _PROXIES if os.environ.get(key)}
+    descriptor = receipt / "recipe-install.json"
+
+    def run(argv, cwd = None, env = None):
+        command, windows_env = wsl_host.recipe_command(
+            descriptor, [str(part) for part in argv], cwd or directory,
+            {**base_env, **(env or {})}, secrets = secrets,
+        )
+        windows_env["WSL_UTF8"] = "1"
+        return _run(engine, command, cancel, env = windows_env, stdin_pipe = True)
+
+    try:
+        wsl_host.guest(["mkdir", "-p", directory])
+        wsl_host.ensure_build_tools(run, activity)
+        if gpu == "rocm":
+            _install_wsl_rocm(engine, run, activity, cancel)
+        server.install(receipt, run, progress, variant = variant, guest_dir = directory)
+        run(["touch", f"{directory}/{INSTALLED_MARKER}"])
+        descriptor.unlink()
+    except BaseException:
+        _remove_guest_install(directory)
+        raise
+    return directory
+
+
 def _install_wsl(engine: str, cancel: threading.Event) -> None:
     """The same hash-pinned lock and checks as on Linux, run inside Studio's WSL distro. Always
     isolated: Studio's Windows packages cannot serve a Linux interpreter."""
@@ -2014,19 +2184,7 @@ def _install_wsl(engine: str, cancel: threading.Event) -> None:
     destination = f"{base}/{directory}"
     python = f"{destination}/bin/python"
     uv = f"{guest_root}/bin/uv"
-    env = {
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "PYTHONNOUSERSITE": "1",
-        "UV_CACHE_DIR": f"{guest_root}/uv-cache",
-        "UV_PYTHON_INSTALL_DIR": f"{guest_root}/python",
-        "UV_NO_CONFIG": "1",
-        "UV_CONCURRENT_DOWNLOADS": "4",
-        "UV_HTTP_RETRIES": "5",
-        # Cache and environments share the distro's ext4 disk.
-        "UV_LINK_MODE": "hardlink",
-        "DEBIAN_FRONTEND": "noninteractive",
-        **(wsl_host.rocm_environment() if rocm else {}),
-    }
+    env = _wsl_install_environment(profile(engine)["platform"])
     secrets = {key: os.environ[key] for key in _PROXIES if os.environ.get(key)}
 
     def guest_run(argv):
@@ -2108,20 +2266,10 @@ def _install_wsl(engine: str, cancel: threading.Event) -> None:
             },
         )
         destination = None
-        try:
-            wsl_host.guest(
-                ["find", base, "-mindepth", "1", "-maxdepth", "1", "-name", "env-*"]
-                + [arg for name in keep for arg in ("!", "-name", name)]
-                + ["-exec", "rm", "-rf", "{}", "+"]
-            )
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            pass
+        _prune_wsl_installs(engine, keep)
     finally:
         if destination is not None:
-            try:
-                wsl_host.guest(["rm", "-rf", destination])
-            except (OSError, RuntimeError, subprocess.TimeoutExpired):
-                pass
+            _remove_guest_install(destination)
     _record_manifest(engine)
     _update(engine, state = "success", phase = "ready", message = "Engine installed")
 
@@ -2155,13 +2303,16 @@ def _install_wsl_rocm(engine: str, guest_run, progress, cancel: threading.Event)
             )
         )
     )
-    if not any(target in profile(engine)["gfx"] for target in found):
+    allowed = profile(engine).get("gfx")
+    if not found or (allowed is not None and not any(target in allowed for target in found)):
         raise RuntimeError(_unsupported_amd_gpu(found))
     wsl_host.write_state(rocm = wsl_host.ROCM_RELEASE)
 
 
 def start_install(engine: str, *, repair: bool = True) -> dict:
-    profile(engine)
+    server = SERVER_ENGINES.get(engine)
+    if server is None or not server.managed:
+        raise ValueError("No install recipe is available for this engine.")
     with _lock:
         if _jobs.get(engine, {}).get("state") == "running" or (
             not repair and _current_install(engine, installed(engine))
@@ -2184,7 +2335,7 @@ def start_install(engine: str, *, repair: bool = True) -> dict:
             threading.Thread(
                 target = _install,
                 args = (engine, cancel, lease),
-                kwargs = {"repair": repair},
+                kwargs = {"repair": repair, "server": server},
                 daemon = True,
             ).start()
         except Exception:
@@ -2222,6 +2373,15 @@ def _strata_cache_data(root: Path) -> set[Path]:
     return dirs
 
 
+def _has_wsl_install(info: dict | None) -> bool:
+    if not info:
+        return False
+    previous = info.get("previous")
+    return info.get("host") == "wsl" or (
+        isinstance(previous, dict) and previous.get("host") == "wsl"
+    )
+
+
 def remove(engine: str) -> dict:
     with engine_lease(engine, exclusive = True):
         root = engine_root() / engine
@@ -2229,7 +2389,7 @@ def remove(engine: str) -> dict:
             raise RuntimeError("Engine directory must not be a symbolic link.")
         from . import wsl_host
 
-        if engine not in SERVER_ENGINES and wsl_host.active():
+        if wsl_host.active() and (engine in PROFILES or _has_wsl_install(installed(engine))):
             if wsl_host.distro_ready():
                 wsl_host.guest(
                     [
@@ -2264,23 +2424,53 @@ def remove_wsl_environment() -> list[dict]:
     """Unregister the private distro. Every engine lives in it, so all must be idle."""
     from contextlib import ExitStack
     from . import wsl_host
+    from .engine_registry_recipes import RecipeEngine
+    from .remote_engine_registries import registry_lock
 
     if not wsl_host.active():
         raise RuntimeError("Unsloth only creates a WSL environment on Windows.")
-    with ExitStack() as stack:
-        for engine in PROFILES:
+    with registry_lock, ExitStack() as stack:
+        recipes = [
+            key for key, server in SERVER_ENGINES.copy().items()
+            if isinstance(server, RecipeEngine)
+            and (server.offers_wsl() or _has_wsl_install(installed(key)))
+        ]
+        engines = tuple(dict.fromkeys((*STACK_ENGINES, *recipes)))
+        for engine in engines:
             stack.enter_context(engine_lease(engine, exclusive = True))
         wsl_host.unregister()
-        for engine in PROFILES:
-            root = engine_root() / engine
-            if root.exists() and not root.is_symlink():
-                shutil.rmtree(root)
-            (engine_root() / f"{engine}.job.json").unlink(missing_ok = True)
-            with _lock:
-                _jobs.pop(engine, None)
-    for engine in PROFILES:
+        for engine in engines:
+            _forget_wsl_recipe_installs(engine)
+    for engine in engines:
         _record_manifest(engine)
-    return [status(engine) for engine in PROFILES]
+    return [status(engine) for engine in recipes]
+
+
+def _forget_wsl_recipe_installs(engine: str) -> None:
+    info = installed(engine)
+    if not _has_wsl_install(info):
+        return
+    root = engine_root() / engine
+    previous = info.get("previous")
+    active_was_wsl = info.get("host") == "wsl"
+    remaining = previous if active_was_wsl else info
+    if isinstance(remaining, dict) and remaining.get("host") != "wsl":
+        _atomic_json(
+            root / "active.json",
+            {key: value for key, value in remaining.items()
+             if key not in ("path", "guest_path", "previous", "previous_directory")},
+        )
+    else:
+        (root / "active.json").unlink(missing_ok = True)
+    for receipt in (info, previous):
+        if isinstance(receipt, dict) and receipt.get("host") == "wsl":
+            directory = receipt.get("directory")
+            if isinstance(directory, str) and directory.startswith("env-") and Path(directory).name == directory:
+                shutil.rmtree(root / directory, ignore_errors = True)
+    if active_was_wsl:
+        (engine_root() / f"{engine}.job.json").unlink(missing_ok = True)
+        with _lock:
+            _jobs.pop(engine, None)
 
 
 def rollback(engine: str) -> dict:
@@ -2299,11 +2489,14 @@ def rollback(engine: str) -> dict:
         path = root / directory
         if previous.get("host") == "wsl":
             from . import wsl_host
+            marker = INSTALLED_MARKER if engine in SERVER_ENGINES else "bin/python"
             try:
                 wsl_host.guest(
-                    ["test", "-f", f"{wsl_host.GUEST_ROOT}/engines/{engine}/{directory}/bin/python"]
+                    ["test", "-f", f"{wsl_host.GUEST_ROOT}/engines/{engine}/{directory}/{marker}"]
                 )
-                present = True
+                present = engine not in SERVER_ENGINES or (
+                    not path.is_symlink() and (path / INSTALLED_MARKER).is_file()
+                )
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
                 present = False
         else:
@@ -2321,6 +2514,8 @@ def rollback(engine: str) -> dict:
             raise RuntimeError(
                 "The previous engine installation was built for another GPU platform. Update the engine instead."
             )
+        if not can_restore_recipe(engine, previous):
+            raise RuntimeError("The previous installation uses a different engine recipe.")
         _atomic_json(
             root / "active.json",
             {
@@ -2330,7 +2525,7 @@ def rollback(engine: str) -> dict:
                 "previous": {
                     k: v
                     for k, v in info.items()
-                    if k not in ("path", "previous", "previous_directory")
+                    if k not in ("path", "guest_path", "previous", "previous_directory")
                 },
             },
         )

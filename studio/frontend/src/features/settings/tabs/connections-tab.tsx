@@ -21,6 +21,7 @@ export function ConnectionsTab() {
       onProvidersChange={setProviders}
       openProviderId={connectionRequested}
       onOpenProviderConsumed={consumeConnectionRequest}
+      showRegistryEngines
     />
   );
 }

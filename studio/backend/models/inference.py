@@ -46,6 +46,7 @@ from utils.upload_limits import VIDEO_INPUT_REFERENCE_JSON_MAX_BYTES
 from core.inference.video_families import MAX_VIDEO_NUM_FRAMES
 from picker.schemas import MAX_CHAT_TEMPLATE_BYTES
 from models.providers import ProviderReasoningConfig, normalize_provider_extra_headers
+from models.engine_options import EngineOptionValues
 from utils.device_sync_settings import sniff_image_type
 from utils.reasoning_budget import validate_reasoning_budget_message
 
@@ -104,6 +105,7 @@ def _mlx_offload_amount(value: Any) -> Any:
 
 
 class LoadRequest(BaseModel):
+    engine_options: EngineOptionValues = Field(default_factory = dict)
     """Request to load a model for inference"""
 
     engine_parallelism: Literal["tensor", "pipeline", "data"] = "tensor"
@@ -787,6 +789,7 @@ class SttLoadRequest(SttContextSettings):
 
 
 class ValidateModelRequest(BaseModel):
+    engine_options: EngineOptionValues = Field(default_factory = dict)
     """Check whether an identifier resolves to a ModelConfig; does NOT load weights."""
 
     engine_parallelism: Literal["tensor", "pipeline", "data"] = "tensor"
@@ -1842,6 +1845,8 @@ class MlxOffloadStatus(BaseModel):
 
 
 class _InferenceRuntimeFields(BaseModel):
+    engine_options: EngineOptionValues = Field(default_factory = dict)
+    engine_model_format: str | None = None
     """Runtime fields shared by load and status responses."""
 
     gguf_lora: Optional[str] = Field(
@@ -2598,6 +2603,9 @@ class LoadProgressResponse(BaseModel):
         description = "Total bytes across all GGUF shards for the active model.",
     )
     fraction: float = Field(0.0, description = "bytes_loaded / bytes_total, clamped to 0..1.")
+    units_loaded: int | None = None
+    units_total: int | None = None
+    unit: Literal["layers", "shards", "host_layers"] | None = None
     warning: Optional[str] = Field(
         None,
         description = (

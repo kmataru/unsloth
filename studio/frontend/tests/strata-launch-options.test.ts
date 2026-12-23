@@ -19,6 +19,7 @@ const { engineLaunchFieldsFrom, engineLaunchFieldsFromParams, nonStackEngineFiel
 const { residentRuntimeMatchesConfig } = await import(
   "../src/features/chat/lib/resident-config-match.ts"
 );
+const { rememberEngineCatalog } = await import("../src/lib/managed-engine.ts");
 
 const picks = { engineMtp: "off" as const, engineParallelRequests: 4 };
 
@@ -102,6 +103,49 @@ test("a changed Strata pick reloads the resident model", () => {
   );
   assert.equal(
     residentRuntimeMatchesConfig({ ...status, engine_parallel_requests: null }, config, standing),
+    false,
+  );
+});
+
+test("registry flags independently control saved settings, launch fields, and resident matching", (t) => {
+  const engine = "registry-engine";
+  rememberEngineCatalog([
+    { engine, capabilities: { mtp: true, parallel_requests: false } },
+    { engine: "strata", capabilities: { mtp: false } },
+  ]);
+  t.after(() => rememberEngineCatalog([]));
+
+  const config = normalizePerModelConfig({ engine, ...picks });
+  assert.equal(config.engineMtp, "off");
+  assert.equal(config.engineParallelRequests, null);
+  const strata = normalizePerModelConfig({ engine: "strata", ...picks });
+  assert.equal(strata.engineMtp, "auto");
+  assert.equal(strata.engineParallelRequests, 4);
+
+  const request = { ...engineLaunchFieldsFromParams(picks), ...nonStackEngineFields(engine) };
+  assert.equal(request.engine_mtp, "off");
+  assert.equal(request.engine_parallel_requests, null);
+
+  const standing = {
+    speculativeType: null,
+    gpuMemoryMode: "auto" as const,
+    gpuLayers: -1,
+    nCpuMoe: 0,
+    reconcileGpuIds: (ids: number[] | null) => ids,
+    resolveContextLength: (length: number | null) => length ?? 0,
+    parallelSlots: 1,
+    splitRatio: null,
+    normalizeSpeculative: (value: string | null | undefined) => value ?? null,
+  };
+  const status = {
+    engine,
+    is_gguf: true,
+    engine_mtp: "off" as const,
+    engine_parallel_requests: 4,
+  };
+  assert.equal(residentRuntimeMatchesConfig(status, config, standing), true);
+  assert.equal(
+    residentRuntimeMatchesConfig({ ...status, engine_mtp: "on" }, config, standing),
     false,
   );
 });

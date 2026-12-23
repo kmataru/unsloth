@@ -8472,7 +8472,11 @@ class ExternalProviderClient:
             self._served_as = cached[3]
             return self._engine, cached[2]
         root = self.base_url.removesuffix("/v1")
-        paths = {engine.fingerprint[0] for engine in SERVER_ENGINES.values() if engine.fingerprint}
+        paths = {
+            engine.fingerprint[0]
+            for engine in SERVER_ENGINES.copy().values()
+            if engine.fingerprint
+        }
         urls = {path: root + path for path in sorted(paths | {"/props"})}
 
         async def probe(path: str, url: str):

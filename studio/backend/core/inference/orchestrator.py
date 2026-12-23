@@ -2931,7 +2931,8 @@ class InferenceOrchestrator:
                     or not managed.alive()
                 ):
                     raise RuntimeError("Model load cancelled")
-                if getattr(managed, "server", None) is not None:
+                server = getattr(managed, "server", None)
+                if server is not None:
                     from core.inference.managed_engine import served_template_options
                     options = served_template_options(options, managed.served_template, model)
                 self.models[model] = {
@@ -2943,6 +2944,8 @@ class InferenceOrchestrator:
                     "engine_gpu_memory_utilization": (options or {}).get("gpu_memory_utilization"),
                     "engine_mtp": (options or {}).get("mtp", "auto"),
                     "engine_parallel_requests": (options or {}).get("parallel_requests"),
+                    "engine_options": (options or {}).get("engine_options", {}),
+                    "engine_model_format": (options or {}).get("model_format"),
                     "is_vision": (options or {}).get("is_vision", config.is_vision),
                     "chat_template_info": {
                         "accepts_multiple_images": bool(
@@ -2958,7 +2961,9 @@ class InferenceOrchestrator:
                     "max_seq_length_requested": context,
                     "load_in_4bit_requested": False,
                     "gpu_ids_requested": gpu_ids,
-                    "gpu_ids": list(gpu_ids or [0]),
+                    "gpu_ids": list(gpu_ids or [0])
+                    if server is None or server.uses_selected_gpus
+                    else [],
                     "tensor_parallel": len(gpu_ids or [0]) > 1
                     and (options or {}).get("parallelism", "tensor") == "tensor",
                     "supports_tools": bool((options or {}).get("tool_parser")),

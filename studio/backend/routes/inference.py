@@ -1091,14 +1091,26 @@ def _openai_stream_error_sse_bytes(error: dict) -> bytes:
     return _openai_stream_error_sse(error).encode("utf-8")
 
 
-def _openai_passthrough_error(status_code, text) -> "HTTPException":
+def _openai_passthrough_error(status_code, text, *, context_length = None) -> "HTTPException":
     """Non-200 passthrough error: overflows become 400 context_length_exceeded; grammar errors get
     advice."""
     if _classify_llama_generation_error(Exception(text)):
+        message = _friendly_error(Exception(text))
+        if message == "An internal error occurred":
+            window = (
+                f"the loaded model's {context_length:,}-token context window"
+                if context_length
+                else "the loaded model's context window"
+            )
+            message = (
+                f"The prompt or requested reply is too long for {window}. "
+                "Increase Context Length in Model settings, shorten the system or project "
+                "instructions, or reduce the requested reply length."
+            )
         return HTTPException(
             status_code = 400,
             detail = openai_error_body(
-                _friendly_error(Exception(text)),
+                message,
                 status = 400,
                 code = "context_length_exceeded",
                 param = "messages",
@@ -20622,13 +20634,17 @@ _MANAGED_ENGINE_LAUNCH_DEFAULTS = {
     "engine_gpu_memory_utilization": None,
     "engine_mtp": "auto",
     "engine_parallel_requests": None,
+    "engine_options": {},
 }
 
 
 def _managed_engine_launch_fields(model_info) -> dict:
     return {
-        field: (model_info or {}).get(field, default)
-        for field, default in _MANAGED_ENGINE_LAUNCH_DEFAULTS.items()
+        **{
+            field: (model_info or {}).get(field, default)
+            for field, default in _MANAGED_ENGINE_LAUNCH_DEFAULTS.items()
+        },
+        "engine_model_format": (model_info or {}).get("engine_model_format"),
     }
 
 
@@ -22238,6 +22254,7 @@ async def _managed_engine_options(request, config, hf_token) -> dict:
             gpu_memory_utilization = getattr(request, "engine_gpu_memory_utilization", None),
             mtp = getattr(request, "engine_mtp", "auto"),
             parallel_requests = getattr(request, "engine_parallel_requests", None),
+            engine_options = getattr(request, "engine_options", None),
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
@@ -26940,6 +26957,13 @@ async def get_load_progress(current_subject: str = Depends(get_current_subject))
                     bytes_loaded = done,
                     bytes_total = total,
                     fraction = min(1.0, done / total),
+                )
+            counter = getattr(managed, "load_counter", None)
+            if managed.phase == "loading_weights" and counter:
+                unit, done, total = counter
+                return LoadProgressResponse(
+                    phase = "loading_weights", unit = unit, units_loaded = done, units_total = total,
+                    fraction = done / total,
                 )
             return LoadProgressResponse(phase = managed.phase)
         llama_backend = loading[0].llama if loading else get_llama_cpp_backend()

@@ -10,6 +10,17 @@ import pytest
 
 from core.inference.engine_adapters import ADAPTERS
 
+
+@pytest.fixture
+def legacy_engine_ids(monkeypatch):
+    from core.inference.engine_specs import SERVER_ENGINES, ServerEngine
+    from core.inference.engine_strata import Strata
+
+    strata = Strata()
+    strata.capabilities = SimpleNamespace(mtp = True, parallel_requests = True)
+    monkeypatch.setitem(SERVER_ENGINES, "strata", strata)
+    monkeypatch.setitem(SERVER_ENGINES, "vllm", ServerEngine())
+
 # What validate_model returns for an unquantized text checkpoint with a tool parser.
 _DEFAULT_OPTIONS = {
     "tool_parser": "hermes",
@@ -176,9 +187,10 @@ def test_seed_and_memory_ceiling_share_the_compile_cache():
         ("engine_gpu_memory_utilization", 0.5),
         ("engine_mtp", "off"),
         ("engine_parallel_requests", 4),
+        ("engine_options", {"max_sequences": 4}),
     ],
 )
-def test_a_changed_launch_option_reloads_the_resident_engine(field, value):
+def test_a_changed_launch_option_reloads_the_resident_engine(field, value, legacy_engine_ids):
     from models.inference import LoadRequest
     from routes.inference import _non_gguf_runtime_settings_match
 
@@ -193,7 +205,7 @@ def test_a_changed_launch_option_reloads_the_resident_engine(field, value):
     assert _non_gguf_runtime_settings_match(backend, request.model_copy(update = {field: value}))
 
 
-def test_overrides_store_only_set_options_and_load_them_back():
+def test_overrides_store_only_set_options_and_load_them_back(legacy_engine_ids):
     from utils.openai_auto_switch_settings import (
         model_override_load_kwargs,
         normalize_model_override,
@@ -213,6 +225,7 @@ def test_overrides_store_only_set_options_and_load_them_back():
             "engine_kv_cache_dtype": "fp8",
             "engine_seed": 0,
             "engine_gpu_memory_utilization": 0.75,
+            "engine_options": {"max_sequences": 4},
         }
     )
     assert entry == {
@@ -220,12 +233,14 @@ def test_overrides_store_only_set_options_and_load_them_back():
         "engine_kv_cache_dtype": "fp8",
         "engine_seed": 0,
         "engine_gpu_memory_utilization": 0.75,
+        "engine_options": {"max_sequences": 4},
     }
     assert normalize_model_override({"engine_gpu_memory_utilization": 1.5}) == {}
     kwargs = model_override_load_kwargs(entry, is_gguf = False)
     assert kwargs["engine_kv_cache_dtype"] == "fp8"
     assert kwargs["engine_seed"] == 0
     assert kwargs["engine_gpu_memory_utilization"] == 0.75
+    assert kwargs["engine_options"] == {"max_sequences": 4}
     assert "engine_seed" not in model_override_load_kwargs(entry, is_gguf = True)
 
 
@@ -256,6 +271,11 @@ def test_a_default_kv_cache_never_probes_the_gpu(tmp_path, monkeypatch):
 def test_sglang_refuses_an_fp8_kv_cache_on_mla_models(tmp_path, monkeypatch, engine, refused):
     # Studio pins SGLang's Triton attention backend, whose MLA path has no FP8 KV cache.
     from core.inference.managed_engine import validate_model
+    from core.inference import managed_engine
+    monkeypatch.setattr(
+        managed_engine, "engine_capability",
+        lambda name, capability: name == "sglang" and capability == "kv_cache_fp8_with_lora",
+    )
 
     _compute_cap(monkeypatch, "9.0")
     (tmp_path / "config.json").write_text(
@@ -294,7 +314,7 @@ def _strata_argv(tmp_path, monkeypatch, system, options):
 
 @pytest.mark.parametrize("system", ["Linux", "Windows"])
 def test_strata_launches_with_the_draft_layer_and_parallel_requests_picked(
-    tmp_path, monkeypatch, system
+    tmp_path, monkeypatch, system, legacy_engine_ids
 ):
     default = _strata_argv(tmp_path, monkeypatch, system, {})
     assert "--mtp" not in default and "--parallel" not in default
@@ -310,7 +330,7 @@ def test_strata_launches_with_the_draft_layer_and_parallel_requests_picked(
         assert argv[len(default) :] == ["--mtp", mtp, "--parallel", str(parallel)]
 
 
-def test_strata_options_reach_only_strata_and_only_when_set(tmp_path, monkeypatch):
+def test_strata_options_reach_only_strata_and_only_when_set(tmp_path, monkeypatch, legacy_engine_ids):
     from core.inference.engine_specs import SERVER_ENGINES
     from core.inference.managed_engine import validate_model
 
@@ -330,6 +350,7 @@ def test_strata_options_reach_only_strata_and_only_when_set(tmp_path, monkeypatc
     assert options["mtp"] == "auto" and "parallel_requests" not in options
     options = validate_model(config, engine = "strata", mtp = "off", parallel_requests = 4)
     assert (options["mtp"], options["parallel_requests"]) == ("off", 4)
+    monkeypatch.delitem(SERVER_ENGINES, "vllm")
     options = validate_model(_config(tmp_path), engine = "vllm", mtp = "off", parallel_requests = 4)
     assert not {"mtp", "parallel_requests"} & set(options)
 
@@ -346,7 +367,7 @@ def test_out_of_range_strata_options_are_refused(field, value):
             model(model_path = "m", engine = "strata", **{field: value})
 
 
-def test_saved_strata_options_load_back():
+def test_saved_strata_options_load_back(legacy_engine_ids):
     from utils.openai_auto_switch_settings import (
         model_override_load_kwargs,
         normalize_model_override,

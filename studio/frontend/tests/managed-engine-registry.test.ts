@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { EngineStatus } from "../src/features/model-picker/api/engines.ts";
-import { installLocalStorageFake, registerStoreStubResolver } from "./helpers/kit.ts";
+import { installLocalStorageFake, readSrc, registerStoreStubResolver } from "./helpers/kit.ts";
 
 registerStoreStubResolver();
 installLocalStorageFake();
@@ -16,10 +16,11 @@ const {
   engineDisplayName,
   isManagedEngineId,
   isStackEngine,
-  rememberEngineNames,
+  rememberEngineCatalog,
 } = await import("../src/lib/managed-engine.ts");
 const {
   enginesForModel,
+  groupEnginesByRegistry,
   hasPrecisionChoice,
   isEngineReady,
   precisionAfterEngineSwitch,
@@ -75,6 +76,138 @@ const VLLM = row({
   precisions: ["auto", "bf16", "fp8"],
 });
 
+test("settings separate built-in engines and group registry engines by source ID", () => {
+  const local = { id: "local", name: "Local registry" };
+  const community = { id: "community", name: "Community registry" };
+  const freeToken = row({ engine: "freetoken", registry_source: local });
+  const other = row({ engine: "other", registry_source: community });
+  const seppia = row({ engine: "seppia", registry_source: { ...local } });
+  assert.deepEqual(groupEnginesByRegistry([VLLM, freeToken, other, seppia, TABBY]), {
+    builtIn: [VLLM, TABBY],
+    registries: [
+      { source: local, engines: [freeToken, seppia] },
+      { source: community, engines: [other] },
+    ],
+  });
+  assert.deepEqual(groupEnginesByRegistry([VLLM]), { builtIn: [VLLM], registries: [] });
+});
+
+test("registry references reuse installed engines and keep badges scoped to the source", () => {
+  const freeToken = row({
+    engine: "freetoken",
+    badge: "Preview",
+    registry_source: { id: "local", name: "Local registry" },
+  });
+  const unavailable = row({ engine: "sglang", installed: false, installed_version: null });
+  const official = {
+    id: "official",
+    name: "org/repository",
+    url: "https://github.com/org/repository",
+    status: "ready" as const,
+    builtins: { vllm: "Stable", sglang: "BETA", tabbyapi: "ALPHA", freetoken: "Ignored" },
+  };
+  const { builtIn, registries } = groupEnginesByRegistry([VLLM, TABBY, unavailable, freeToken], {
+    local_folders: [{
+      id: "local",
+      name: "Local registry",
+      status: "ready",
+      builtins: { vllm: "BETA", "unknown-engine": "Future" },
+    }],
+    official,
+    community: [],
+  });
+  assert.deepEqual(builtIn, [VLLM, TABBY, unavailable]);
+  const localRows = registries.find((group) => group.source.id === "local")?.engines;
+  assert.deepEqual(localRows?.map((row) => [row.engine, row.badge]), [
+    ["vllm", "BETA"], ["freetoken", "Preview"],
+  ]);
+  const officialRows = registries.find((group) => group.source.id === "official")?.engines;
+  assert.deepEqual(officialRows?.map((row) => [row.engine, row.installed, row.badge]), [
+    ["vllm", true, "Stable"], ["sglang", false, "BETA"], ["tabbyapi", true, "ALPHA"],
+  ]);
+  assert.equal(officialRows?.[0].installed_version, VLLM.installed_version);
+  assert.equal(officialRows?.[0].job, VLLM.job);
+});
+
+test("Official lists an installed engine whose active recipe comes from Local", () => {
+  const local = { id: "local", name: "Local registry" };
+  const official = { id: "official", name: "Official registry" };
+  const installed = { ...VLLM, registry_source: local };
+  const { registries } = groupEnginesByRegistry([installed], {
+    official: {
+      ...official,
+      url: "https://github.com/org/repository",
+      status: "ready",
+      engine_ids: ["vllm"],
+    },
+    community: [],
+  });
+  assert.deepEqual(registries, [
+    { source: local, engines: [installed] },
+    { source: official, engines: [{ ...installed, registry_source: official }] },
+  ]);
+});
+
+test("registered host folders have their own Local engine groups", () => {
+  const first = { id: "local-folder-first", name: "First registry", status: "ready" as const };
+  const second = { id: "local-folder-second", name: "Second registry", status: "ready" as const };
+  const rows = [
+    row({ engine: "local-first-example", registry_source: first }),
+    row({ engine: "local-second-example", registry_source: second }),
+  ];
+  const { registries } = groupEnginesByRegistry(rows, {
+    local_folders: [first, second],
+    official: { id: "official", name: "Official", url: "https://github.com/org/repo", status: "ready" },
+    community: [],
+  });
+  assert.deepEqual(registries.map(({ source, engines }) => [source.id, engines[0].engine]), [
+    [first.id, rows[0].engine],
+    [second.id, rows[1].engine],
+  ]);
+});
+
+test("More engines reuses the Quickstart navigation in registry order", () => {
+  const settings = readSrc("features/model-picker/components/inference-engines.tsx");
+  assert.match(settings, /<IconTabNav/);
+  assert.match(settings, /id: "official"[\s\S]*id: "community"[\s\S]*id: "local"/);
+  assert.match(settings, /active=\{registryTab\}\s+onChange=\{setRegistryTab\}/);
+});
+
+test("registry managers appear only in their respective tabs", () => {
+  const settings = readSrc("features/model-picker/components/inference-engines.tsx");
+  const official = settings.indexOf('registryTab === "official"');
+  const community = settings.indexOf('registryTab === "community"');
+  const local = settings.indexOf('registryTab === "local"');
+  const end = settings.indexOf("</SettingsSection>", local);
+  assert.ok(official >= 0 && official < community && community < local && local < end);
+  assert.doesNotMatch(settings.slice(official, community), /<EngineRegistryManager/);
+  assert.match(settings.slice(community, local), /<EngineRegistryManager kind="community"/);
+  assert.match(settings.slice(local, end), /<EngineRegistryManager kind="local"/);
+  assert.equal(settings.match(/<EngineRegistryManager/g)?.length, 2);
+});
+
+test("registry settings load local logos with authentication and retry on catalog refresh", () => {
+  const settings = readSrc("features/model-picker/components/inference-engines.tsx");
+  const logo = readSrc("features/model-picker/components/registry-engine-logo.tsx");
+  assert.match(settings, /<RegistryEngineLogo\s+logo=\{engine\.logo_url\}/);
+  assert.ok(settings.includes("<ApiProviderLogo providerType={undefined} name={nameOf(engine)}"));
+  assert.ok(logo.includes("authFetch(localLogo, {"));
+  assert.ok(logo.includes('cache: "no-store"'));
+  assert.ok(logo.includes('addEventListener("studio-engines-changed", changed)'));
+});
+
+test("an installed registry recipe remains ready while its update is available", () => {
+  const installed = row({
+    engine: "registered-engine",
+    current: false,
+    update_available: true,
+    installed_recipe_available: true,
+  });
+  assert.equal(isEngineReady(installed), true);
+  assert.equal(isEngineReady({ ...installed, installed_recipe_available: false }), false);
+  assert.equal(isEngineReady({ ...installed, unsupported_reason: "Unsupported host" }), false);
+});
+
 test("an engine is listed under the name the API gives it", () => {
   assert.equal(engineDisplayName("tabbyapi", [VLLM, TABBY]), "ExLlamaV3");
   assert.equal(engineDisplayName("vllm", [VLLM, TABBY]), "vLLM");
@@ -88,9 +221,9 @@ test("an engine is listed under the name the API gives it", () => {
     "strata",
   );
   assert.equal(engineDisplayName("toString", []), "toString");
-  rememberEngineNames([VLLM, TABBY]);
+  rememberEngineCatalog([VLLM, TABBY]);
   assert.equal(engineDisplayName("tabbyapi"), "ExLlamaV3");
-  rememberEngineNames([]);
+  rememberEngineCatalog([]);
   assert.equal(engineDisplayName("tabbyapi"), "tabbyapi");
 });
 

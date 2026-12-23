@@ -195,6 +195,97 @@ def test_an_engine_serves_authenticated_chat_and_releases_its_resources(running)
     assert process.poll() is not None and not workdir.exists() and not engine.alive()
 
 
+def test_a_registry_engine_installs_streams_chat_and_stops(fake, monkeypatch, tmp_path, launch_env):
+    import yaml
+
+    from core.inference import engine_registry, managed_engine, remote_engine_registries
+
+    registry = tmp_path / "engines.yaml"
+    entry = {
+        "id": "registry-engine",
+        "name": "Registry Engine",
+        "version": "2026-preview",
+        "formats": ["safetensors"],
+        "gpu_selection": "automatic",
+        "readiness": {"path": "/health", "ready_field": ["loaded"]},
+        "launch": {
+            "argv": [
+                "${python}", "${install_dir}/server.py", "--port", "${port}",
+                "--model", "${model_id}", "--requests", "${work_dir}/requests.jsonl",
+            ],
+            "auth_env": "FAKE_ENGINE_KEY",
+        },
+        "variants": [{
+            "id": "native",
+            "install": [{
+                "kind": "command",
+                "argv": [
+                    "${python}", "-c", "import shutil, sys; shutil.copyfile(*sys.argv[1:])",
+                    str(FIXTURE), "${install_dir}/server.py",
+                ],
+            }],
+        }],
+    }
+    registry.write_text(
+        yaml.safe_dump({"schema_version": 2, "engines": [entry]}),
+        encoding = "utf-8",
+    )
+    engines = engine_registry.load_registry(engine_registry.LocalRegistrySource(registry), set()).engines
+    registered = engines["registry-engine"]
+    monkeypatch.setitem(engine_specs.SERVER_ENGINES, registered.id, registered)
+    monkeypatch.setitem(engine_install.ENGINE_NAMES, registered.id, registered.name)
+    assert engine_install.status(fake.id)["registry_source"] is None
+    def unexpected_gpu(*args, **kwargs):
+        pytest.fail("The engine's recipe does not require Studio GPU selection.")
+
+    monkeypatch.setattr(engine_install, "_driver_rows", unexpected_gpu)
+    monkeypatch.setattr(managed_engine, "resolve_requested_gpu_ids", unexpected_gpu)
+    monkeypatch.setattr(managed_engine, "_child_cuda_mask", unexpected_gpu)
+
+    assert registered.id in engine_specs.managed_engine_ids()
+    status = engine_install.status(registered.id)
+    assert status["name"] == "Registry Engine"
+    assert status["registry_source"] == {"id": "local", "name": "Local registry"}
+    assert _install(registered.id)["state"] == "success"
+    # Simulate an existing installation created before Studio kept its recipe.
+    active = engine_install.installed(registered.id)
+    (Path(active["path"]) / ".unsloth-recipe.json").unlink()
+    entry["version"] = "2026-next"
+    registry.write_text(
+        yaml.safe_dump({"schema_version": 2, "engines": [entry]}),
+        encoding = "utf-8",
+    )
+    updated = engine_registry.load_registry(engine_registry.LocalRegistrySource(registry), set())
+    with remote_engine_registries.registry_lock:
+        remote_engine_registries._replace_recipes("local", updated.engines)
+    status = engine_install.status(registered.id)
+    assert status["installed_version"] == "2026-preview"
+    assert status["version"] == "2026-next" and status["update_available"]
+    assert status["installed_recipe_available"] and not status["current"]
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}", encoding = "utf-8")
+    request = SimpleNamespace(gpu_ids = [], gguf_variant = None, model_path = str(model))
+    assert managed_engine.validate_load(registered.id, request) == []
+    engine = managed_engine.ManagedEngine(registered.id)
+    try:
+        engine.start("org/model", 4096, [], launch_env, model_path = str(model))
+        assert engine.server.version == "2026-preview"
+        process, workdir = engine.process, engine._workdir
+        chunks = engine.generate(messages = [{"role": "user", "content": "hi"}])
+        assert "".join(chunks) == "Hello from the fake engine."
+    finally:
+        engine.stop()
+    assert process.poll() is not None
+    assert not workdir.exists()
+    assert _install(registered.id)["state"] == "success"
+    status = engine_install.status(registered.id)
+    assert status["installed_version"] == "2026-next" and not status["update_available"]
+    assert status["can_rollback"]
+    assert engine_install.rollback(registered.id)["installed_version"] == "2026-preview"
+    engine_install.remove(registered.id)
+
+
 def test_a_start_waits_for_the_engine_to_report_ready(fake, monkeypatch, tmp_path, launch_env):
     from core.inference import managed_engine
 

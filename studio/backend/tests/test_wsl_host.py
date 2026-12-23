@@ -53,6 +53,36 @@ def test_to_guest_path():
         wsl_host.to_guest_path(r"\\server\share\model")
 
 
+def test_recipe_listener_checks_the_windows_relay_and_guest_group(monkeypatch, tmp_path):
+    import psutil
+
+    windows_path = r"C:\Program Files\WSL\wslrelay.exe"
+    port = 18999
+    conn = types.SimpleNamespace(
+        pid = 123, laddr = types.SimpleNamespace(port = port, ip = "127.0.0.1"),
+        raddr = (), status = psutil.CONN_LISTEN,
+    )
+    monkeypatch.setenv("ProgramW6432", r"C:\Program Files")
+    monkeypatch.setattr(psutil, "net_connections", lambda **_: [conn])
+    monkeypatch.setattr(psutil, "Process", lambda _: types.SimpleNamespace(exe = lambda: windows_path))
+    monkeypatch.setattr(wsl_host, "to_guest_path", lambda _: "/mnt/test/recipe-launch.json")
+    calls = []
+
+    def guest(argv, **_):
+        calls.append(argv)
+        if len(calls) == 1:
+            raise RuntimeError("Another guest process owns the port")
+
+    monkeypatch.setattr(wsl_host, "guest", guest)
+    assert not wsl_host.recipe_owns_listener(tmp_path, port)
+    assert wsl_host.recipe_owns_listener(tmp_path, port)
+    assert calls[0][-3:] == ["listen", "/mnt/test/recipe-launch.json", str(port)]
+
+    windows_path = r"C:\Users\Me\wslrelay.exe"
+    assert not wsl_host.recipe_owns_listener(tmp_path, port)
+    assert len(calls) == 2
+
+
 def test_decode_reads_wsl_utf16_and_guest_utf8():
     assert wsl_host.decode("Default Version: 2".encode("utf-16-le")) == "Default Version: 2"
     assert wsl_host.decode("\ufeffok".encode("utf-16-le")) == "ok"

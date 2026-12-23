@@ -25,5 +25,5 @@ test("a new vLLM or SGLang connection points at Unsloth's own engine", () => {
   assert.match(hint, /scrollTarget: "resources-engines"/);
   assert.match(hint, /\{isOwner \? \(\s+<>\s+\{" "\}\s+<button/);
   const resources = read("features/settings/tabs/resources-tab.tsx");
-  assert.match(resources, /<InferenceEnginesSection ref=\{enginesRef\} \/>/);
+  assert.match(resources, /<InferenceEnginesSection ref=\{enginesRef\} manageRegistries \/>/);
 });

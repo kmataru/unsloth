@@ -69,7 +69,7 @@ test("one tab row holds every example, with no jump links above it; Agents opens
   assert.equal(tabs.match(/<h2/g)?.length, 1);
   assert.match(tabs, /<h2[^>]*>\s*\{t\("settings\.apiKeys\.quickstartTitle"\)\}/);
   assert.doesNotMatch(tabs, /<h3/);
-  assert.match(tabs, /entry\.id === "agents"\s*\? useSettingsDialogStore\.getState\(\)\.openDialog\("agents"\)/);
+  assert.match(tabs, /id === "agents"\s*\? useSettingsDialogStore\.getState\(\)\.openDialog\("agents"\)/);
   assert.match(tabs, /\.\.\.\(isOwner\s*\? \[[\s\S]*?id: "agents" as const/);
   for (const [target, tab] of [["api-keys-media-api", "media"], ["api-keys-audio-api", "audio"], ["api-keys-decision-api", "decision"]]) {
     assert.match(tabs, new RegExp(`"${target}": "${tab}"`));
@@ -88,7 +88,8 @@ test("one tab row holds every example, with no jump links above it; Agents opens
   const monitor = readSrc("features/api-monitor/api-monitor-page.tsx");
   assert.doesNotMatch(monitor, /<ApiJumpLinks|<UsageExamples/);
   assert.match(monitor, /<ApiExampleTabNav kind=\{kind\} onChange=\{setKind\}/);
-  assert.match(tabs, /font-heading text-ui-15/);
+  assert.match(tabs, /<IconTabNav/);
+  assert.match(readSrc("components/icon-tab-nav.tsx"), /font-heading text-ui-15/);
   for (const icon of ["MessageCircleIcon", "ImageIcon", "AiSpeechIcon", "TaskDone01Icon", "BotIcon"]) {
     assert.match(tabs, new RegExp(`icon: ${icon}`));
   }

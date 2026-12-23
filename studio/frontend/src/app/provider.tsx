@@ -2,6 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { AppReadinessBoundary } from "@/components/app-readiness";
+import { EngineUpdateBanner } from "@/components/engine-update-banner";
 import { LlamaUpdateBanner } from "@/components/llama-update-banner";
 import {
   ClosingScreen,
@@ -1076,6 +1077,7 @@ function TauriWrapper({ children }: { children: ReactNode }) {
             positioned={false}
             enabled={!WEB_UPDATE_HIDDEN_ROUTES.has(pathname)}
           />
+          <EngineUpdateBanner enabled={!WEB_UPDATE_HIDDEN_ROUTES.has(pathname)} />
           <DownloadManagerPanel positioned={false} />
           {/* Last in the stack, so the persistent card sits at the corner. */}
           <LoadedModelsIndicator positioned={false} />
@@ -1114,6 +1116,7 @@ function TauriWrapper({ children }: { children: ReactNode }) {
                 positioned={false}
                 enabled={!hidesTitlebarSidebar}
               />
+              <EngineUpdateBanner enabled={!hidesTitlebarSidebar} />
               <DownloadManagerPanel positioned={false} />
               <LoadedModelsIndicator positioned={false} />
             </TauriUpdateLayer>

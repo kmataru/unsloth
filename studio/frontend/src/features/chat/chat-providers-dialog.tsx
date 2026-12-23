@@ -59,10 +59,16 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { useIsAccountOwner, useLoginMode } from "@/features/auth";
+import { EngineInstall } from "@/features/model-picker/components/inference-engines";
+import { useEngines } from "@/features/model-picker/hooks/use-engines";
 import { useSettingsDialogStore } from "@/features/settings";
 import { useT } from "@/i18n";
-import { ApiProviderLogo } from "./api-provider-logo";
-import { ConnectionGallery, buildConnectionGallery } from "./connection-gallery";
+import {
+  ConnectionGallery,
+  ConnectionGalleryLogo,
+  type ConnectionGalleryItem,
+  buildConnectionGallery,
+} from "./connection-gallery";
 import { ConnectionModelList } from "./connection-model-list";
 import { ConnectionRow, ConnectionStatusLine } from "./connection-row";
 import {
@@ -412,6 +418,7 @@ interface ChatProvidersSettingsProps {
   openProviderId?: string | null;
   onOpenProviderConsumed?: () => void;
   onClose?: () => void;
+  showRegistryEngines?: boolean;
 }
 
 export { codexCapabilitiesWithPlanModels };
@@ -443,6 +450,7 @@ export function ChatProvidersSettings({
   openProviderId = null,
   onOpenProviderConsumed,
   onClose,
+  showRegistryEngines = false,
 }: ChatProvidersSettingsProps) {
   const providersRef = useRef(providers);
   // Re-render when a listing learns model names.
@@ -455,6 +463,8 @@ export function ChatProvidersSettings({
   const t = useT();
   const navigate = useNavigate();
   const [providerType, setProviderType] = useState<string>("");
+  const [registryChoice, setRegistryChoice] = useState<ConnectionGalleryItem | null>(null);
+  const { engines } = useEngines(showRegistryEngines, false, true);
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
 
@@ -602,7 +612,10 @@ export function ChatProvidersSettings({
 
   const chooseProviderType = (value: string) => {
     if (editingProviderId) return;
-    if (!(isOpenCodeProviderType(providerType) && isOpenCodeProviderType(value))) {
+    const choice = findRegistryChoice(value);
+    const type = choice ? LEGACY_CUSTOM_PROVIDER_TYPE : value;
+    setRegistryChoice(choice ?? null);
+    if (!(isOpenCodeProviderType(providerType) && isOpenCodeProviderType(type))) {
       setApiKey("");
     }
     formCheckRequestRef.current += 1;
@@ -610,15 +623,15 @@ export function ChatProvidersSettings({
     setModelsLoading(false);
     checkedKeyRef.current = "";
     setFormCheck(null);
-    setProviderType(value);
+    setProviderType(type);
     setReasoningConfig(null);
     setAvailableModels([]);
     setSelectedModelIds([]);
     setManualModelIds("");
     setModelSearchQuery("");
     setShowOlderModels(false);
-    if (isCustomProviderType(value)) {
-      setCustomProviderName(customProviderDisplayName(value));
+    if (isCustomProviderType(type)) {
+      setCustomProviderName(choice?.name ?? customProviderDisplayName(type));
     }
   };
 
@@ -640,9 +653,15 @@ export function ChatProvidersSettings({
   }, [registry]);
   // The form's picker lists what the gallery lists, in the same groups.
   const pickerGroups = useMemo(
-    () => buildConnectionGallery(menuRegistry),
-    [menuRegistry],
+    () => buildConnectionGallery(menuRegistry, "", engines),
+    [menuRegistry, engines],
   );
+  const findRegistryChoice = (value: string) =>
+    pickerGroups.find((group) => group.id === "registry")?.items.find(
+      (item) => item.providerType === value,
+    );
+  const registryEngine = engines.find((engine) => engine.engine === registryChoice?.engine?.engine);
+  const pickerValue = registryChoice?.providerType ?? connectionPickerValue(providerType);
   const selectedProviderContract = registryByType.get(
     toExternalBackendProviderType(providerType),
   );
@@ -707,9 +726,9 @@ export function ChatProvidersSettings({
     isAccountOwner &&
     !usesOAuth &&
     (loginMode === "multi" || editingProvider?.shared === true);
-  const selectedProviderLabel = isCustomProviderType(providerType)
+  const selectedProviderLabel = registryChoice?.name ?? (isCustomProviderType(providerType)
     ? customProviderDisplayName(providerType)
-    : selectedProviderContract?.display_name;
+    : selectedProviderContract?.display_name);
   // A saved connection reads as its name; only an unsaved draft is "New".
   const formTitle = editingProviderId
     ? editingProvider?.name || selectedProviderLabel || "Edit"
@@ -868,8 +887,8 @@ export function ChatProvidersSettings({
 
   useEffect(() => {
     if (!providerType || editingProviderId) return;
-    if (seededProviderTypeRef.current === providerType) return;
-    seededProviderTypeRef.current = providerType;
+    if (seededProviderTypeRef.current === pickerValue) return;
+    seededProviderTypeRef.current = pickerValue;
     setMaxOutputTokensDraft("");
     setFirstTokenModeDraft("settings");
     setFirstTokenMinutesDraft("");
@@ -886,7 +905,7 @@ export function ChatProvidersSettings({
     const entry = registryByType.get(providerType);
     if (!entry) {
       if (isCustomProviderType(providerType)) {
-        setCustomProviderName(customProviderDisplayName(providerType));
+        setCustomProviderName(registryChoice?.name ?? customProviderDisplayName(providerType));
         setBaseUrlDraft(customProviderDefaultBaseUrl(providerType));
       }
       return;
@@ -896,7 +915,7 @@ export function ChatProvidersSettings({
     setManualModelIds("");
     setModelSearchQuery("");
     setBaseUrlDraft("");
-  }, [providerType, editingProviderId, registryByType]);
+  }, [providerType, pickerValue, registryChoice, editingProviderId, registryByType]);
 
   const totalModels = useMemo(
     () =>
@@ -976,6 +995,7 @@ export function ChatProvidersSettings({
   }
 
   function resetForm() {
+    setRegistryChoice(null);
     // Every form transition retires the in-flight Codex request; its shared spinner blocks the next form.
     codexCatalogRequestRef.current += 1;
     setModelsLoading(false);
@@ -1018,10 +1038,12 @@ export function ChatProvidersSettings({
 
   function openAddProvider(presetType?: string) {
     resetForm();
-    const type = presetType ?? providerType;
+    const choice = presetType ? findRegistryChoice(presetType) : undefined;
+    const type = choice ? LEGACY_CUSTOM_PROVIDER_TYPE : (presetType ?? providerType);
     if (presetType) {
-      setProviderType(presetType);
-      setCustomProviderName(customProviderDisplayName(presetType));
+      setRegistryChoice(choice ?? null);
+      setProviderType(type);
+      setCustomProviderName(choice?.name ?? customProviderDisplayName(type));
     }
     setBaseUrlDraft(customProviderDefaultBaseUrl(type));
     const entry = type ? registryByType.get(type) : null;
@@ -1945,6 +1967,7 @@ export function ChatProvidersSettings({
   }
 
   async function editProvider(provider: ExternalProviderConfig) {
+    setRegistryChoice(null);
     if (provider.sharedByOwner) {
       toast.info("This connection is shared by the owner. Only they can change it.");
       return;
@@ -2674,7 +2697,7 @@ export function ChatProvidersSettings({
                   </p>
                 </div>
                 <Select
-                  value={connectionPickerValue(providerType)}
+                  value={pickerValue}
                   onValueChange={chooseProviderType}
                 >
                   <SelectTrigger
@@ -2708,11 +2731,7 @@ export function ChatProvidersSettings({
                               }
                             >
                               <span className="flex min-w-0 items-center gap-2">
-                                <ApiProviderLogo
-                                  providerType={item.providerType}
-                                  className="size-4"
-                                  title={item.name}
-                                />
+                                <ConnectionGalleryLogo item={item} className="size-4" />
                                 <span className="truncate">{item.name}</span>
                               </span>
                             </SelectItem>
@@ -2726,6 +2745,19 @@ export function ChatProvidersSettings({
               {editingProviderId == null && isManagedEngineType(providerType) ? (
                 <ManagedEngineHint engine={providerType} />
               ) : null}
+              {registryEngine && (
+                <SettingsSection
+                  title={registryChoice?.name ?? registryEngine.engine}
+                  description={t("managedEngines.description")}
+                >
+                  {registryEngine.install_unsupported_reason || registryEngine.unsupported_reason ? (
+                    <p className="text-xs text-muted-foreground">
+                      {registryEngine.install_unsupported_reason || registryEngine.unsupported_reason}
+                    </p>
+                  ) : null}
+                  <EngineInstall key={registryEngine.engine} engine={registryEngine} management />
+                </SettingsSection>
+              )}
 
               {isOpenCodeProviderType(providerType) ? (
                 <div className="grid grid-cols-[minmax(140px,1fr)_minmax(0,calc(320px*var(--ui-space-scale,1)))] items-start gap-4 py-3 @max-[520px]:grid-cols-1">
@@ -2924,7 +2956,9 @@ export function ChatProvidersSettings({
                     type="text"
                     value={baseUrlDraft}
                     onChange={(event) => setBaseUrlDraft(event.target.value)}
-                    placeholder={customProviderBaseUrlPlaceholder(providerType)}
+                    placeholder={
+                      registryChoice ? "http://localhost:<port>/v1" : customProviderBaseUrlPlaceholder(providerType)
+                    }
                     className="mt-[var(--ui-title-cap-inset)] h-9 text-sm @max-[520px]:mt-0"
                   />
                 </div>
@@ -3602,6 +3636,7 @@ export function ChatProvidersSettings({
       <div className="flex max-w-[calc(760px*var(--ui-space-scale,1))] flex-col gap-3 pb-8">
         <ConnectionGallery
           registry={menuRegistry}
+          engines={engines}
           connectedTypes={connectedTypes}
           loading={registryLoading}
           onPick={(type) => openAddProvider(type)}

@@ -28,16 +28,18 @@ from utils.hardware.hardware import resolve_requested_gpu_ids
 from .engine_install import (
     ENGINE_NAMES,
     built_for_this_gpu,
+    can_restore_recipe,
     driver_library_path,
     engine_lease,
     installed,
+    installed_server,
     profile,
     profile_digest,
     rocm_loads_quantization,
     stale,
     support_reason,
 )
-from .engine_specs import SERVER_ENGINES, STACK_ENGINES, Launch, model_format
+from .engine_specs import SERVER_ENGINES, STACK_ENGINES, Launch, engine_capability, model_format
 from .chat_template_helpers import INLINE_THOUGHT_PAIRS, compile_runtime_chat_template
 from .managed_engine_log import ManagedEngineLog
 from .engine_adapters import (
@@ -208,14 +210,23 @@ def _card_numbers(name: str, platform: str, gpu_ids: list[int]) -> list[int]:
     return list(gpu_ids)
 
 
-def validate_load(engine: str, request) -> list[int]:
-    """Returns the physical GPU ids to launch on, all inside the GPUs Studio may use."""
-    profile(engine)
+def _validate_load_gpus(engine, request, server, *, wsl_recipe = False) -> tuple[list[int], list[int]]:
+    def support(gpu_id = None):
+        if server is not None and server is not SERVER_ENGINES.get(engine):
+            return support_reason(engine, gpu_id, server = server)
+        return support_reason(engine) if gpu_id is None else support_reason(engine, gpu_id)
+
     gpu_ids = list(request.gpu_ids or [])
     if len(set(gpu_ids)) != len(gpu_ids) or any(gpu_id < 0 for gpu_id in gpu_ids):
         raise ValueError("Select distinct, non-negative GPU indices.")
+    if server is not None and not server.uses_selected_gpus:
+        if gpu_ids:
+            raise ValueError(f"{server.name} selects its own devices. Use automatic GPU selection.")
+        if reason := support():
+            raise ValueError(reason)
+        return [], []
     if engine == "strata":
-        reason = support_reason(engine)
+        reason = support()
         if reason:
             raise ValueError(reason)
     if gpu_ids:
@@ -229,8 +240,9 @@ def validate_load(engine: str, request) -> list[int]:
             gpu_ids = gpu_ids[:1]
     if not gpu_ids:
         raise ValueError("Unsloth has no GPU it can assign to this engine.")
-    server = SERVER_ENGINES.get(engine)
-    if server is not None and server.sets_device_mask and profile(engine)["platform"] == "rocm":
+    if server is not None and server.single_gpu and len(gpu_ids) > 1:
+        raise ValueError(f"{server.name} runs on one GPU. Select a single GPU.")
+    if server is not None and server.sets_device_mask and not wsl_recipe and profile(engine)["platform"] == "rocm":
         # Before the support checks below, so they read the card the engine will run on.
         usable = _windows_rows_matching_hip()
         if usable and not request.gpu_ids:
@@ -266,15 +278,28 @@ def validate_load(engine: str, request) -> list[int]:
                 "Use only HIP_VISIBLE_DEVICES or only ROCR_VISIBLE_DEVICES instead."
             )
     mig_rows = _mig_rows(gpu_ids)
-    for position, gpu_id in enumerate(gpu_ids):
-        checked = int(mig_rows[position]["physical_index"]) if mig_rows else gpu_id
-        reason = support_reason(engine, checked)
+    physical_gpu_ids = [int(row["physical_index"]) for row in mig_rows] if mig_rows else gpu_ids
+    for gpu_id, checked in zip(gpu_ids, physical_gpu_ids):
+        reason = support(checked)
         if reason:
             raise ValueError(f"GPU {gpu_id}: {reason}")
-    if server is not None and server.sets_device_mask:
+    if server is not None and server.sets_device_mask and not wsl_recipe:
         # Refused here, before the resident model is unloaded.
         _card_numbers(server.name, profile(engine)["platform"], gpu_ids)
+    return gpu_ids, physical_gpu_ids
+
+
+def validate_load(engine: str, request) -> list[int]:
+    """Return GPU IDs inside Studio's selection, or no IDs for a self-configuring engine."""
+    host = profile(engine)
+    server = SERVER_ENGINES.get(engine)
     info = installed(engine)
+    recipe = installed_server(engine, info) if info and server is not None and server.requires_recipe_match else None
+    server = recipe or server
+    if info and info.get("guest_path"):
+        gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server, wsl_recipe = True)
+    else:
+        gpu_ids, physical_gpu_ids = _validate_load_gpus(engine, request, server)
     if not info:
         raise ValueError(
             f"Install {ENGINE_NAMES[engine]} in Settings > System > Inference engines first."
@@ -284,12 +309,13 @@ def validate_load(engine: str, request) -> list[int]:
             f"Unsloth's packages changed since {ENGINE_NAMES[engine]} was installed. Repair it in Settings > System > Inference engines."
         )
     if info.get("profile_digest") != profile_digest(engine) and not (
-        info.get("restored") and built_for_this_gpu(engine, info)
+        (recipe is not None or info.get("restored"))
+        and built_for_this_gpu(engine, info)
+        and can_restore_recipe(engine, info)
     ):
         raise ValueError(
             f"Update {ENGINE_NAMES[engine]} in Settings > System > Inference engines first."
         )
-    server = SERVER_ENGINES.get(engine)
     is_gguf = bool(request.gguf_variant or request.model_path.lower().endswith(".gguf"))
     if getattr(request, "is_lora", False) or (
         is_gguf and (server is None or "gguf" not in server.formats)
@@ -302,6 +328,7 @@ def validate_load(engine: str, request) -> list[int]:
     if getattr(request, "chat_template_override", None):
         raise ValueError("Optional engines do not yet support template overrides.")
     if server is not None:
+        server.check_installed(info, host["platform"], physical_gpu_ids)
         if getattr(request, "engine_precision", "auto") != "auto":
             raise ValueError(f"{server.name} loads a model at its stored precision.")
         return gpu_ids
@@ -395,6 +422,7 @@ def _validate_server_model(server, config, hf_token) -> dict:
     local = Path(config.path) if getattr(config, "is_local", False) else None
     found = model_format(local, str(getattr(config, "path", None) or config.identifier))
     metadata = {}
+    quant = None
     if found != "gguf":
         try:
             if local is not None:
@@ -404,6 +432,8 @@ def _validate_server_model(server, config, hf_token) -> dict:
                 source = Path(hf_hub_download(config.identifier, "config.json", token = hf_token))
             metadata = json.loads(source.read_text(encoding = "utf-8"))
         except Exception:
+            metadata = {}
+        if not isinstance(metadata, dict):
             metadata = {}
         if isinstance(metadata, dict) and metadata:
             text_config = metadata.get("text_config")
@@ -439,6 +469,11 @@ def _validate_server_model(server, config, hf_token) -> dict:
         "parallelism": "tensor",
         "is_vision": bool(metadata.get("vision_config") or getattr(config, "is_vision", False)),
         "model_format": found,
+        "prequantized": bool(quant) or found in ("gguf", "exl3", "gptq", "awq"),
+        "mla_attention": bool(
+            (metadata["text_config"] if isinstance(metadata.get("text_config"), dict) else metadata)
+            .get("kv_lora_rank")
+        ),
     }
     if gguf_file:
         options["gguf_file"] = gguf_file
@@ -466,15 +501,43 @@ def validate_model(
     gpu_memory_utilization = None,
     mtp = "auto",
     parallel_requests = None,
+    engine_options = None,
 ) -> dict:
     """Check plain metadata before releasing the previous resident model."""
-    if engine in SERVER_ENGINES:
-        options = _validate_server_model(SERVER_ENGINES[engine], config, hf_token)
-        if engine == "strata":
-            # Always sent: Strata keeps an earlier Off unless told auto.
+    server = SERVER_ENGINES.get(engine)
+    if server is not None and server.requires_recipe_match:
+        server = installed_server(engine, installed(engine)) or server
+    if server is not None:
+        options = _validate_server_model(server, config, hf_token)
+        if getattr(server, "run_options", None):
+            legacy = {
+                "precision": precision if precision != "auto" else None,
+                "parallelism": parallelism if parallelism != "tensor" else None,
+                "kv_cache_dtype": kv_cache_dtype if kv_cache_dtype != "auto" else None,
+                "seed": seed,
+                "gpu_memory_utilization": gpu_memory_utilization,
+                "mtp": mtp if mtp != "auto" else None,
+                "parallel_requests": parallel_requests,
+            }
+            resolved = server.resolve_run_options(engine_options or {}, legacy)
+            for setting in server.run_options:
+                if setting.unquantized_only and setting.id in resolved and options["prequantized"]:
+                    raise ValueError(f"{setting.label} is only supported for unquantized checkpoints.")
+            if (
+                getattr(server.capabilities, "kv_cache_fp8_with_lora", False)
+                and resolved.get("kv_cache_dtype") == "fp8" and options["mla_attention"]
+            ):
+                raise ValueError(f"{server.name} cannot use an FP8 KV cache with this model's attention.")
+            options["recipe_options"] = resolved
+            options["engine_options"] = engine_options or {}
+            options.update({key: value for key, value in legacy.items() if value is not None})
+            return options
+        if getattr(getattr(server, "capabilities", None), "mtp", False):
             options["mtp"] = mtp
-            if parallel_requests is not None:
-                options["parallel_requests"] = parallel_requests
+        if parallel_requests is not None and getattr(
+            getattr(server, "capabilities", None), "parallel_requests", False
+        ):
+            options["parallel_requests"] = parallel_requests
         return options
     if config.is_local:
         path = Path(config.path) / "config.json"
@@ -534,7 +597,7 @@ def validate_model(
         and quant.get("load_in_8bit", False),
         "load_format": "bitsandbytes"
         if quant.get("quant_method") == "bitsandbytes"
-        or (engine == "vllm" and precision == "int4" and parallelism != "pipeline")
+        or (engine_capability(engine, "int4_pipeline_constraint") and precision == "int4" and parallelism != "pipeline")
         else "auto",
     }
     # Unset options stay out of the dict, so a default load keeps today's argv and cache key.
@@ -591,7 +654,7 @@ def validate_model(
                 "Choose Model default for KV cache on this GPU."
             )
     metadata = metadata.get("text_config") or metadata
-    if engine == "sglang" and kv_cache_dtype == "fp8" and metadata.get("kv_lora_rank"):
+    if engine_capability(engine, "kv_cache_fp8_with_lora") and kv_cache_dtype == "fp8" and metadata.get("kv_lora_rank"):
         # Studio pins SGLang to the Triton attention backend, whose MLA path has no FP8 KV cache.
         raise ValueError(
             "SGLang cannot use an FP8 KV cache with this model's attention. "
@@ -790,6 +853,23 @@ _MAMBA_SEQ_LIMIT = re.compile(
     r"max_num_seqs \((\d+)\) exceeds available Mamba cache blocks \((\d+)\)"
 )
 
+_LOAD_COUNTERS = (
+    ("host_layers", re.compile(r"\bmoe-host\s+(\d{1,7})\s*/\s*(\d{1,7})\s+layers backed in pinned host RAM\b", re.I)),
+    ("shards", re.compile(r"\bloading (?:safetensors )?(?:checkpoint|weight) shards?\b[^\r\n]*?\b(\d{1,7})\s*/\s*(\d{1,7})\b", re.I)),
+    ("layers", re.compile(r"\b(?:loading|loaded) (?:layer\s+)?(\d{1,7})\s*/\s*(\d{1,7})\s*layers?\b", re.I)),
+    ("layers", re.compile(r"\bloading (?:model )?layers?\b[^\r\n]*?\b(\d{1,7})\s*/\s*(\d{1,7})\b", re.I)),
+    ("layers", re.compile(r"\bloading (?:model )?weights\b[^\r\n]*?\b(\d{1,7})\s*/\s*(\d{1,7})\s+layers\b", re.I)),
+)
+
+
+def _read_load_counter(line: str) -> tuple[str, int, int] | None:
+    for unit, pattern in _LOAD_COUNTERS:
+        if match := pattern.search(line):
+            done, total = map(int, match.groups())
+            if 0 <= done <= total and total > 0:
+                return unit, done, total
+    return None
+
 
 # Per launch config, so a reload skips the failing first launch.
 _SEQ_LIMITS: dict[tuple, int] = {}
@@ -927,6 +1007,7 @@ class ManagedEngine:
         self.context = 0
         self.phase = "starting"
         self.download_bytes = None
+        self.load_counter = None
         self._cancel = threading.Event()
         self._lock = threading.RLock()
         self._lease = None
@@ -1064,6 +1145,7 @@ class ManagedEngine:
             ):
                 raise RuntimeError("Model load cancelled")
             capture_logs = self.engine in MANAGED_ENGINE_LOG_FAMILIES
+            self.load_counter = None
             attempt_log = ManagedEngineLog.open(self.engine) if capture_logs else None
             self._attempt_log = attempt_log
             secrets_to_redact = (self.key,)
@@ -1076,9 +1158,12 @@ class ManagedEngine:
                 info = installed(self.engine)
                 if info is None:
                     raise RuntimeError("The selected engine is no longer installed.")
-                port = _free_port(_PORT_LIMIT if self.engine == "sglang" else None)
+                self.server = installed_server(self.engine, info)
+                if self.server is None or not can_restore_recipe(self.engine, info):
+                    raise RuntimeError("The engine recipe changed. Update the engine in Settings.")
+                port = _free_port(engine_capability(self.engine, "max_port", None))
                 self.base_url = f"http://127.0.0.1:{port}"
-                if self.engine == "sglang" and model_path and ":" in model:
+                if engine_capability(self.engine, "lora_alias_collision") and model_path and ":" in model:
                     # SGLang reserves colons for LoRA aliases. Keep the real path separate.
                     model = "unsloth-local-" + hashlib.sha256(model.encode()).hexdigest()[:16]
                 picks = self.server is not None and self.server.picks_context
@@ -1088,100 +1173,22 @@ class ManagedEngine:
                 self.thought_template = (options or {}).get("thought_template")
                 stdin = None
                 cwd = None
-                if self.server is not None:
+                wsl_recipe = bool(info.get("guest_path"))
+                if wsl_recipe:
+                    command, child_env = self._recipe_wsl_command(
+                        info, env, gpu_ids, options, model, model_path, port, cancel_event
+                    )
+                    child_env["WSL_UTF8"] = "1"
+                    if child_env.get("HF_TOKEN"):
+                        secrets_to_redact += (child_env["HF_TOKEN"],)
+                    stdin = subprocess.PIPE
+                    self._guest_environment = info["guest_path"]
+                else:
                     command, child_env, cwd = self._server_command(
                         info, env, gpu_ids, options, model, model_path, port, cancel_event
                     )
                     if self.engine == "strata" and sys.platform == "win32":
                         stdin = subprocess.PIPE
-                elif info.get("host") == "wsl":
-                    command, child_env = self._wsl_command(
-                        info, env, gpu_ids, options, trust_remote_code, model, model_path, port
-                    )
-                    if capture_logs:
-                        # Keep launcher diagnostics in the same encoding as guest stdout.
-                        child_env["WSL_UTF8"] = "1"
-                        # The guest may have received an implicit token from a credential helper.
-                        if child_env.get("HF_TOKEN"):
-                            secrets_to_redact += (child_env["HF_TOKEN"],)
-                    # The guest runner ends the engine when this pipe closes (stop, or Studio dying).
-                    stdin = subprocess.PIPE
-                    self._guest_environment = info["path"]
-                else:
-                    child_env = {
-                        k: v
-                        for k, v in env.items()
-                        if not k.startswith(("PYTHON", "UV_", "PIP_", "SGLANG_", "VLLM_"))
-                    }
-                    from utils.native_path_leases import child_env_without_native_path_secret
-
-                    child_env = child_env_without_native_path_secret(child_env)
-                    child_env.pop("VIRTUAL_ENV", None)
-                    child_env.pop("LD_PRELOAD", None)
-                    child_env.pop("LD_LIBRARY_PATH", None)
-                    if driver := driver_library_path(env):
-                        child_env["LD_LIBRARY_PATH"] = driver
-                    child_env["PATH"] = os.pathsep.join(
-                        [
-                            info["path"] + "/bin",
-                            *([info["studio_prefix"] + "/bin"] if info.get("shared") else []),
-                            child_env.get("PATH", os.defpath),
-                        ]
-                    )
-                    child_env["CUDA_VISIBLE_DEVICES"] = _child_cuda_mask(gpu_ids or [0])
-                    rocm = info.get("platform") == "rocm"
-                    if rocm:
-                        child_env.update(_rocm_visibility(child_env, gpu_ids or [0]))
-                    child_env["PYTHONNOUSERSITE"] = "1"
-                    _point_tls_at_studio_ca_bundle(child_env)
-                    from .engine_install import engine_root
-
-                    cache = (
-                        engine_root()
-                        / self.engine
-                        / "cache"
-                        / self._cache_key(info, model, gpu_ids, options)
-                    )
-                    child_env["VLLM_CACHE_ROOT"] = str(cache)
-                    child_env["TORCHINDUCTOR_CACHE_DIR"] = str(cache / "inductor")
-                    child_env["TRITON_CACHE_DIR"] = str(cache / "triton")
-                    # FlashInfer's JIT build files name this env's sources; a shared ~/.cache outlives a replaced env.
-                    child_env["FLASHINFER_WORKSPACE_BASE"] = info["path"]
-                    child_env.pop("CUDA_PATH", None)
-                    _apply_cuda_environment(child_env, info, os.pathsep)
-                    measure = (
-                        (lambda ids: _engine_memory_rows(info, child_env, ids)) if rocm else None
-                    )
-                    memory_fraction = gpu_memory_fraction(
-                        gpu_ids or [0],
-                        memory_reserve_mib(self.engine, options),
-                        RESERVE_SHARE,
-                        measure,
-                    )
-                    child_env.update(self._native_runtime_env(info, len(gpu_ids or [0])))
-                    child_env.update(self.adapter.key_environment(self.key))
-                    command = self.adapter.command(
-                        info["path"] + "/bin/python",
-                        model_path or model,
-                        port,
-                        self.key,
-                        self.context,
-                        memory_fraction,
-                        len(gpu_ids or [0]),
-                        **(
-                            {
-                                "options": {**options, "engine_version": info.get("version")},
-                                "trust_remote_code": trust_remote_code,
-                            }
-                            if options
-                            else {}
-                        ),
-                        **(
-                            {"served_model_name": model}
-                            if model_path and model_path != model
-                            else {}
-                        ),
-                    )
                 self.process = spawn_on_lifetime_thread(
                     lambda: subprocess.Popen(
                         command,
@@ -1238,11 +1245,17 @@ class ManagedEngine:
                         continue
                     # The port was released before the engine binds it: probe (with the key) only our own listener.
                     port_number = int(self.base_url.rsplit(":", 1)[1])
-                    if not (
-                        self.server is not None
-                        and self._workdir is not None
-                        and self.server.owns_listener(self._workdir, port_number)
-                    ) and not LlamaCppBackend._health_listener_is_ours(self.process, port_number):
+                    if wsl_recipe:
+                        from .wsl_host import recipe_owns_listener
+
+                        owns_listener = recipe_owns_listener(self._workdir, port_number)
+                    else:
+                        owns_listener = (
+                            self.server is not None
+                            and self._workdir is not None
+                            and self.server.owns_listener(self._workdir, port_number)
+                        ) or LlamaCppBackend._health_listener_is_ours(self.process, port_number)
+                    if not owns_listener:
                         self._cancel.wait(0.25)
                         continue
                     try:
@@ -1308,10 +1321,17 @@ class ManagedEngine:
         self.served_template = template if isinstance(template, str) and template.strip() else None
         return True
 
-    def _server_command(self, info, env, gpu_ids, options, model, model_path, port, cancel_event):
+    def _create_workdir(self) -> Path:
         import tempfile
 
         from .engine_install import engine_root
+
+        runs = engine_root() / self.engine / "run"
+        runs.mkdir(mode = 0o700, parents = True, exist_ok = True)
+        self._workdir = Path(tempfile.mkdtemp(prefix = "start-", dir = runs))
+        return self._workdir
+
+    def _server_command(self, info, env, gpu_ids, options, model, model_path, port, cancel_event):
         from utils.native_path_leases import child_env_without_native_path_secret
 
         child_env = {k: v for k, v in env.items() if not k.startswith(("PYTHON", "UV_", "PIP_"))}
@@ -1324,7 +1344,7 @@ class ManagedEngine:
             [info["path"] + "/bin", child_env.get("PATH", os.defpath)]
         )
         own_mask = self.server.sets_device_mask
-        if not own_mask:
+        if self.server.uses_selected_gpus and not own_mask:
             child_env["CUDA_VISIBLE_DEVICES"] = _child_cuda_mask(gpu_ids or [0])
             if info.get("platform") == "rocm":
                 child_env.update(_rocm_visibility(child_env, gpu_ids or [0]))
@@ -1334,26 +1354,22 @@ class ManagedEngine:
         hub_cache = None
         model_data_dir = None
         if self.engine == "strata":
-            from .engine_strata import STRATA_CACHE_DIR, qwen4_catalog_build
+            from .engine_strata import STRATA_CACHE_DIR
             from utils.hf_cache_settings import get_hf_cache_paths
 
             paths = get_hf_cache_paths()
             hub_cache = Path(env.get("HF_HUB_CACHE") or paths.hub_cache)
             # An engine repair rotates env-* directories. Weights must outlive that rotation.
             model_data_dir = hub_cache / STRATA_CACHE_DIR
-            gguf_file = (options or {}).get("gguf_file")
-            build = qwen4_catalog_build(model, gguf_file)
-            if not local and not build:
+            if not local:
                 local = self._local_snapshot(model, env, options)
         elif not local:
             local = self._local_snapshot(model, env, options)
         if self._cancel.is_set() or (cancel_event is not None and cancel_event.is_set()):
             raise RuntimeError("Model load cancelled")
-        runs = engine_root() / self.engine / "run"
-        runs.mkdir(mode = 0o700, parents = True, exist_ok = True)
-        self._workdir = Path(tempfile.mkdtemp(prefix = "start-", dir = runs))
+        self._create_workdir()
         # Studio's mask renumbers the selection from zero.
-        picked = list(gpu_ids or [0])
+        picked = list(gpu_ids or [0]) if self.server.uses_selected_gpus else []
         launch_gpus = list(range(len(picked)))
         if own_mask:
             launch_gpus = _card_numbers(self.server.name, info.get("platform"), picked)
@@ -1376,6 +1392,75 @@ class ManagedEngine:
         )
         child_env.update(command.env)
         return [str(part) for part in command.argv], child_env, command.cwd
+
+    def _recipe_wsl_command(self, info, env, gpu_ids, options, model, model_path, port, cancel_event):
+        from . import wsl_host
+        from .engine_specs import INSTALLED_MARKER
+        from hub.utils.hf_tokens import _HF_TOKEN_ENV_KEYS
+
+        guest_dir = info["guest_path"]
+        try:
+            wsl_host.guest(["test", "-f", f"{guest_dir}/{INSTALLED_MARKER}"], timeout = 120)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("The installed WSL engine is unavailable. Repair it in Settings.") from exc
+        local = model_path or self._local_snapshot(model, env, options)
+        if self._cancel.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            raise RuntimeError("Model load cancelled")
+        model_path = wsl_host.to_guest_path(local)
+        workdir = self._create_workdir()
+        guest_workdir = wsl_host.to_guest_path(workdir)
+        rocm = info.get("platform") == "rocm"
+        guest_env = {
+            "PATH": f"{guest_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib",
+            "PYTHONNOUSERSITE": "1",
+            "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            "LIBRARY_PATH": "/usr/lib/wsl/lib",
+            "HF_HOME": f"{wsl_host.GUEST_ROOT}/hf",
+            **(wsl_host.rocm_environment() if rocm else {}),
+            **({"HF_ENDPOINT": env["HF_ENDPOINT"]} if env.get("HF_ENDPOINT") else {}),
+            **({"HF_HUB_OFFLINE": "1"} if _offline(env) else {}),
+        }
+        devices = []
+        if self.server.uses_selected_gpus:
+            picked = list(gpu_ids or [0])
+            devices = picked if rocm else wsl_host.guest_gpu_indices(picked)
+            if not self.server.sets_device_mask:
+                mask = ",".join(map(str, devices))
+                guest_env["CUDA_VISIBLE_DEVICES"] = mask
+                if rocm:
+                    guest_env["HIP_VISIBLE_DEVICES"] = mask
+                devices = list(range(len(devices)))
+        command = self.server.command(
+            Launch(
+                env_path = Path(info["path"]),
+                model_path = model_path,
+                served_name = model,
+                port = port,
+                key = self.key,
+                context = self.context,
+                gpu_ids = devices,
+                workdir = workdir,
+            ),
+            guest_dir = guest_dir,
+            guest_work_dir = guest_workdir,
+        )
+        secrets = {
+            key: env[key]
+            for key in (*_HF_TOKEN_ENV_KEYS, "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
+            if env.get(key)
+        }
+        if not any(key in secrets for key in _HF_TOKEN_ENV_KEYS):
+            token = _token_file_token(env)
+            if token:
+                secrets["HF_TOKEN"] = token
+        if command.auth_env:
+            secrets[command.auth_env] = command.env.pop(command.auth_env)
+        return wsl_host.recipe_command(
+            workdir / "recipe-launch.json", command.argv, guest_workdir,
+            {**guest_env, **command.env}, secrets = secrets,
+            withhold = tuple(key.upper() for key in _HF_TOKEN_ENV_KEYS if key not in secrets),
+            track_listener = True,
+        )
 
     def _local_snapshot(self, model, env, options) -> str:
         import glob
@@ -1570,6 +1655,15 @@ class ManagedEngine:
             except Exception:
                 # A failed scrub must never publish the raw line or stop draining the child.
                 continue
+            if self.phase != "ready":
+                if self.phase == "warming_up":
+                    self.load_counter = None
+                elif counter := _read_load_counter(clean):
+                    previous = self.load_counter
+                    if previous is None or (counter[0], counter[2]) != (previous[0], previous[2]) or counter[1] >= previous[1]:
+                        self.load_counter = counter
+                    self.download_bytes = None
+                    self.phase = "loading_weights"
             self._tail.append(clean.strip()[-1000:])
             if attempt_log is not None:
                 attempt_log.write_redacted(clean)
@@ -1592,7 +1686,8 @@ class ManagedEngine:
                     # Closing the pipe asks the launcher to stop its managed server.
                     try:
                         self.process.stdin.close()
-                        self.process.wait(timeout = self.server.stop_timeout if self.server else 15)
+                        timeout = 15 if self._guest_environment or self.server is None else self.server.stop_timeout
+                        self.process.wait(timeout = timeout)
                         graceful = True
                     except (OSError, subprocess.TimeoutExpired):
                         pass

@@ -34,10 +34,22 @@ class Command:
     argv: list
     env: dict = field(default_factory = dict)
     cwd: Optional[str] = None
+    auth_env: Optional[str] = None
 
 
 # Written last, so an interrupted install never has it.
 INSTALLED_MARKER = ".unsloth-engine"
+
+
+@dataclass(frozen = True)
+class EngineRegistrySource:
+    id: str
+    name: str
+    directory: Path | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return self.directory is not None
 
 
 class ServerEngine:
@@ -46,6 +58,8 @@ class ServerEngine:
     # False: the user runs this engine; Studio never installs or loads it.
     managed = True
     version = ""
+    badge: str | None = None
+    registry_source: EngineRegistrySource | None = None
     formats: tuple = ()
     systems: tuple = ("Linux",)
     gpu_platforms: tuple = ("cuda",)
@@ -59,6 +73,9 @@ class ServerEngine:
     # The engine sets its own CUDA/HIP_VISIBLE_DEVICES from card numbers, so Studio sets no mask.
     sets_device_mask = False
     picks_context = False
+    single_gpu = False
+    uses_selected_gpus = True
+    requires_recipe_match = False
 
     def digest(self) -> str:
         return hashlib.sha256(f"{self.id}:{self.version}".encode()).hexdigest()
@@ -74,10 +91,17 @@ class ServerEngine:
     def install_reason(self) -> Optional[str]:
         return None
 
+    def nvidia_support_reason(self, rows: list) -> Optional[str]:
+        """Report recipe-specific requirements after the NVIDIA driver probe."""
+        return None
+
     def install(
         self, env_path: Path, run: Callable[..., str], progress: Callable[..., None]
     ) -> None:
         raise NotImplementedError
+
+    def check_installed(self, info: dict, gpu_platform: str, physical_gpu_ids: list[int]) -> None:
+        """Check the selected installation before replacing the resident model."""
 
     def check_model(self, model_dir: Optional[Path], config: Any) -> None:
         """Raise ValueError for a model this engine cannot load; nothing is unloaded before this."""
@@ -135,18 +159,19 @@ def model_format(model_dir: Optional[Path], model_path: str = "") -> Optional[st
 
 SERVER_ENGINES: dict[str, ServerEngine] = {}
 STACK_ENGINES = ("vllm", "sglang")
+REGISTRY_ENGINE_IDS = frozenset((*STACK_ENGINES, "strata", "tabbyapi"))
 
 
 def is_managed_engine(name: Any) -> bool:
-    return isinstance(name, str) and (name in STACK_ENGINES or name in managed_server_engines())
+    return isinstance(name, str) and bool((engine := SERVER_ENGINES.get(name)) and engine.managed)
 
 
 def managed_server_engines() -> dict:
-    return {name: engine for name, engine in SERVER_ENGINES.items() if engine.managed}
+    return {name: engine for name, engine in SERVER_ENGINES.copy().items() if engine.managed}
 
 
 def managed_engine_ids() -> tuple:
-    return (*STACK_ENGINES, *managed_server_engines())
+    return tuple(managed_server_engines())
 
 
 def checked_engine(name: Any, *, allow_auto: bool = True) -> str:
@@ -164,6 +189,12 @@ def register(engine: ServerEngine) -> ServerEngine:
     return engine
 
 
+def engine_capability(engine_id: str, name: str, default=False):
+    """Read a capability from the registered engine recipe."""
+    caps = getattr(SERVER_ENGINES.get(engine_id), "capabilities", None)
+    return getattr(caps, name, default)
+
+
 def server_engine(name: Any) -> Optional[ServerEngine]:
     return SERVER_ENGINES.get(name) if isinstance(name, str) else None
 
@@ -174,7 +205,7 @@ def engine_names() -> dict[str, str]:
 
 def identify(probe: Callable[[str], Any]) -> Optional[ServerEngine]:
     seen: dict[str, Any] = {}
-    for engine in SERVER_ENGINES.values():
+    for engine in SERVER_ENGINES.copy().values():
         if not engine.fingerprint:
             continue
         path, matches = engine.fingerprint
@@ -189,4 +220,4 @@ def identify(probe: Callable[[str], Any]) -> Optional[ServerEngine]:
     return None
 
 
-from . import engine_maya, engine_strata, engine_tabbyapi  # noqa: E402,F401
+from . import engine_maya  # noqa: E402,F401

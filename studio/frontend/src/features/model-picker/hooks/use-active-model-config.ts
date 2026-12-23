@@ -7,6 +7,7 @@ import { isGgufEngine, isManagedEngineId } from "@/lib/managed-engine";
 import { isNpuModelId } from "@/features/npu";
 import { looksLikeLocalPath } from "@/lib/local-path";
 import { useMemo } from "react";
+import { EMPTY_ENGINE_OPTIONS } from "../../../lib/engine-run-options.ts";
 import {
   type PerModelConfig,
   isServedByLlamaCpp,
@@ -38,6 +39,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   const engineParallelRequests = useChatRuntimeStore(
     (s) => s.params.engineParallelRequests ?? null,
   );
+  const engineOptions = useChatRuntimeStore((s) => s.params.engineOptions ?? EMPTY_ENGINE_OPTIONS);
   const loadIn4bit = useChatRuntimeStore((s) => s.params.loadIn4bit !== false);
   const activeGgufVariant = useChatRuntimeStore((s) => s.activeGgufVariant);
   const activeLoadId = useChatRuntimeStore((s) => s.activeLoadId);
@@ -137,6 +139,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
       engineParallelism,
       engineMtp,
       engineParallelRequests,
+      engineOptions,
       customContextLength: customContextLength ?? null,
       // Self-sizing backends carry no pin: this is the resolved length, not the user's choice.
       maxSeqLength: isGgufModel || isMlx || isNpuModelId(checkpoint) ? null : maxSeqLength,
@@ -212,6 +215,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
     engineGpuMemoryUtilization,
     engineMtp,
     engineParallelRequests,
+    engineOptions,
     loadIn4bit,
     customContextLength,
     kvCacheDtype,

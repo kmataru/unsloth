@@ -62,6 +62,7 @@ class ManagedToolTransport:
         self._preserve_thinking = preserve_thinking
         self._message_fitter = message_fitter
         self._reply_cap = reply_cap
+        self.sent_messages = None
         # The tool loop keeps a turn's reasoning_content on the assistant message only when asked.
         self.preserves_reasoning = bool(engine.reasoning_parser and preserve_thinking)
 
@@ -116,6 +117,7 @@ class ManagedToolTransport:
             await self._reply_cap(body)
         if cancel_event.is_set():
             return
+        self.sent_messages = body["messages"]
         async with self.client.stream(
             "POST",
             self.engine.base_url + "/v1/chat/completions",
@@ -124,7 +126,9 @@ class ManagedToolTransport:
         ) as response:
             if response.status_code != 200:
                 await response.aread()
-                raise api._openai_passthrough_error(response.status_code, response.text)
+                raise api._openai_passthrough_error(
+                    response.status_code, response.text, context_length = self.engine.context
+                )
             lines = closing_response_lines(response)
             try:
                 async for line in lines:
@@ -453,6 +457,9 @@ async def managed_tool_chat(
                 request_body.get("tools"),
             )
 
+    async def served_window():
+        return engine.context
+
     loaded_mcp_tools = ()
     if tools:
         from core.inference.tools import mcp_restored_names
@@ -501,6 +508,8 @@ async def managed_tool_chat(
                         promoted_image_parts = promoted_image_parts,
                         continue_final_message = continuing,
                         loaded_mcp_tools = loaded_mcp_tools,
+                        served_window = served_window,
+                        max_tokens = body.get("max_tokens"),
                     ),
                     policy = ToolLoopPolicy(
                         tools = tools,
@@ -543,7 +552,9 @@ async def managed_tool_chat(
                     json = request_body,
                 )
                 if response.status_code != 200:
-                    raise api._openai_passthrough_error(response.status_code, response.text)
+                    raise api._openai_passthrough_error(
+                        response.status_code, response.text, context_length = engine.context
+                    )
                 data = response.json()
                 if isinstance(data, dict) and "model" in data:
                     data["model"] = public
@@ -799,7 +810,9 @@ async def managed_engine_completions(request, current_subject, backend, body):
     if response.status_code != 200:
         await close()
         api.api_monitor.fail(monitor_id, response.text[:500])
-        raise api._openai_passthrough_error(response.status_code, response.text)
+        raise api._openai_passthrough_error(
+            response.status_code, response.text, context_length = engine.context
+        )
 
     if not stream:
         await close()

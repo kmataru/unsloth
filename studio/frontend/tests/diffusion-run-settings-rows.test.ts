@@ -52,7 +52,7 @@ test("the diffusion runner has no slots or drafter argument, so the Speed group 
 test("KV Cache Dtype is not offered for a diffusion model", () => {
   const lines = ggufAdvancedLines();
   const label = lines.findIndex((line) =>
-    line.includes('>{t("modelConfigPage.kvCache.label")}</span>'),
+    line.includes('label={t("modelConfigPage.kvCache.label")}'),
   );
   assert.equal(enText("modelConfigPage.kvCache.label"), "KV Cache Dtype");
   assert.notEqual(label, -1, "no KV Cache Dtype row");

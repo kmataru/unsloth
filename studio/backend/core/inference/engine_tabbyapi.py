@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from .engine_specs import Command, Launch, ServerEngine, register
+from .engine_specs import Command, Launch, ServerEngine
 
 _REPOSITORY = "https://github.com/theroyallab/tabbyAPI"
 # The commit pins exllamav3's wheels through its pyproject.toml.
@@ -217,6 +217,3 @@ class TabbyAPI(ServerEngine):
         if "loading model" in lowered or "loading" in lowered and "modules" in lowered:
             return "loading_weights"
         return None
-
-
-register(TabbyAPI())
