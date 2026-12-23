@@ -6,7 +6,6 @@ import { AdvancedGpuSlider, GpuSliderStackedContext } from "./advanced-gpu-slide
 // eslint-disable-next-line no-restricted-imports -- leaf import; the UI barrels would cycle.
 import { VramBudgetControl } from "@/features/settings/components/vram-budget-control";
 import {
-  ArrowTurnBackwardIcon,
   Cancel01Icon,
   DragDropVerticalIcon,
 } from "@hugeicons/core-free-icons";
@@ -57,6 +56,18 @@ import { useSliderDraft } from "@/hooks/use-slider-draft";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { InfoHint } from "@/components/ui/info-hint";
+import {
+  AdvancedGroup,
+  LABEL_CLASS,
+  LABEL_CLASS_WRAP,
+  NUMBER_INPUT_CLASS,
+  ROW_CLASS,
+  RunSettingsLabel,
+  RunSettingsReset,
+  RunSettingsSelect,
+  SELECT_TRIGGER_CLASS,
+  TEXT_INPUT_CLASS,
+} from "./run-settings-controls";
 import {
   Select,
   SelectContent,
@@ -305,19 +316,8 @@ import {
   type NumericValueInputHandle,
 } from "./numeric-value-input";
 
-const ROW_CLASS = "config-row flex min-h-8 items-center justify-between gap-3";
-const LABEL_CLASS =
-  "min-w-0 truncate text-ui-13 font-medium leading-[1.25] tracking-nav text-foreground";
-const LABEL_CLASS_WRAP =
-  "min-w-0 text-ui-13 font-medium leading-[1.25] tracking-nav text-foreground";
 const CONTROL_SURFACE =
   "rounded-full border-transparent bg-[var(--panel-input-surface)] hover:bg-[var(--panel-input-surface-hover)] dark:bg-[var(--panel-input-surface)] dark:hover:bg-[var(--panel-input-surface-hover)]";
-// Fixed width so the box does not jump under the caret; narrow for a ~240px panel.
-const INPUT_WIDTH_CLASS = "w-[calc(84px*var(--ui-space-scale,1))] shrink-0";
-const SELECT_WIDTH_CLASS = "w-auto max-w-full shrink-0";
-const SELECT_TRIGGER_CLASS = `panel-select-trigger grid h-8! min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 ${SELECT_WIDTH_CLASS} [&_[data-slot=select-value]]:min-w-0 [&_[data-slot=select-value]]:truncate [&>svg]:shrink-0`;
-const NUMBER_INPUT_CLASS = `panel-field h-8 ${INPUT_WIDTH_CLASS}`;
-const TEXT_INPUT_CLASS = `panel-field h-8 ${INPUT_WIDTH_CLASS} min-w-0`;
 
 // Bare number: "auto (2048)" overflows the 84px field.
 function autoFieldProps(served: number | null | undefined) {
@@ -672,15 +672,11 @@ function GgufContextLengthSetting({
   const shown = draft == null ? value : fromSlider(draft);
   const isAuto = shown === 0;
   const reset = isAuto ? null : (
-    <button
-      type="button"
-      onClick={() => onChange(0)}
-      className="inline-flex size-[calc(18px*var(--ui-space-scale,1))] shrink-0 items-center justify-center rounded-full text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      aria-label={t("modelConfigPage.context.resetAria")}
+    <RunSettingsReset
+      onReset={() => onChange(0)}
+      label={t("modelConfigPage.context.resetAria")}
       title={t("modelConfigPage.context.resetTitle")}
-    >
-      <HugeiconsIcon icon={ArrowTurnBackwardIcon} className="size-4" strokeWidth={2} />
-    </button>
+    />
   );
   const label = (
     // The hint and reset float after the label, so the slider's left gap counts from its text.
@@ -1385,23 +1381,6 @@ function useStoredPerModelConfig(
   return useMemo(
     () => resolveInitialConfig(configId, ggufVariant),
     [configId, ggufVariant, version],
-  );
-}
-
-function AdvancedGroup({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <section aria-label={title} className="space-y-3 pt-2">
-      <h3 className="text-ui-10 font-semibold uppercase leading-none tracking-wider text-muted-foreground">
-        {title}
-      </h3>
-      <div className="space-y-5">{children}</div>
-    </section>
   );
 }
 
@@ -2489,38 +2468,26 @@ function GgufAdvancedSettings({
       <AdvancedGroup title={t("modelConfigPage.groups.memory")}>
       {!isDiffusion && (
       <div className={ROW_CLASS}>
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className={LABEL_CLASS}>{t("modelConfigPage.kvCache.label")}</span>
-          <InfoHint>
-            {t("modelConfigPage.kvCache.ggufHint")}
-          </InfoHint>
-        </div>
-        <Select
+        <RunSettingsLabel hint={t("modelConfigPage.kvCache.ggufHint")}>
+          {t("modelConfigPage.kvCache.label")}
+        </RunSettingsLabel>
+        <RunSettingsSelect
+          label={t("modelConfigPage.kvCache.label")}
           value={config.kvCacheDtype ?? KV_CACHE_DTYPE_AUTO}
           onValueChange={(v) =>
             update({ kvCacheDtype: v === KV_CACHE_DTYPE_AUTO ? null : v })
           }
         >
-          <SelectTrigger
-            animateRadius={false}
-            icon={ChevronDownStandardIcon}
-            iconClassName="size-3.5"
-            className={SELECT_TRIGGER_CLASS}
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent className="menu-soft-surface ring-0 border-0 rounded-lg">
-            <SelectItem value={KV_CACHE_DTYPE_AUTO}>
-              {kvCacheAutoLabel(served?.kvCacheDtype)}
+          <SelectItem value={KV_CACHE_DTYPE_AUTO}>
+            {kvCacheAutoLabel(served?.kvCacheDtype)}
+          </SelectItem>
+          <SelectItem value="f16">f16</SelectItem>
+          {kvCacheDtypeOptions(llamaBackend, config.kvCacheDtype).map((dtype) => (
+            <SelectItem key={dtype} value={dtype}>
+              {dtype}
             </SelectItem>
-            <SelectItem value="f16">f16</SelectItem>
-            {kvCacheDtypeOptions(llamaBackend, config.kvCacheDtype).map((dtype) => (
-              <SelectItem key={dtype} value={dtype}>
-                {dtype}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+          ))}
+        </RunSettingsSelect>
       </div>
       )}
 

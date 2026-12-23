@@ -7,13 +7,7 @@ import { IconTabNav } from "@/components/icon-tab-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import { useIsAccountOwner } from "@/features/auth";
 import { ApiProviderLogo } from "@/features/chat/api-provider-logo";
 import { formatBytes } from "@/features/hub/lib/format";
@@ -54,6 +48,7 @@ import { useEngines } from "../hooks/use-engines";
 import { EngineRegistryManager } from "./engine-registry-manager";
 import { RegistryEngineLogo } from "./registry-engine-logo";
 import { EngineRunOptions } from "./engine-run-options";
+import { AdvancedGroup, ROW_CLASS, RunSettingsLabel, RunSettingsSelect } from "./run-settings-controls";
 import { EMPTY_ENGINE_OPTIONS, type EngineOptions, type EngineOptionValue } from "@/lib/engine-run-options";
 
 const nameOf = (engine: EngineStatus) =>
@@ -627,45 +622,38 @@ export function InferenceEnginePicker({
     return null;
   }
   return (
-    <div hidden={!expanded && !needsFallback} className="space-y-2">
-      <div className="config-row flex min-h-8 flex-wrap items-center justify-between gap-2 text-ui-13">
-        <span>{t("managedEngines.picker")}</span>
+    <div hidden={!expanded && !needsFallback} className="space-y-3">
+      <div className={ROW_CLASS}>
+        <RunSettingsLabel>{t("managedEngines.picker")}</RunSettingsLabel>
         {showInstallNotice && allBlocked ? (
           <span className="pe-2 text-ui-13 text-muted-foreground">
             {needsFallback && selected ? nameOf(selected) : "llama.cpp"}
           </span>
         ) : (
-          <Select
+          <RunSettingsSelect
+            label={t("managedEngines.picker")}
             value={value}
             onValueChange={(next) => onChange(next as InferenceEngine)}
           >
-            <SelectTrigger
-              className="w-44"
-              aria-label={t("managedEngines.picker")}
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="auto">{t("managedEngines.default")}</SelectItem>
-              {engines.map((engine) => (
-                <SelectItem
-                  key={engine.engine}
-                  value={engine.engine}
-                  disabled={!!engine.unsupported_reason}
-                >
-                  {nameOf(engine)}
-                  <EngineStageBadge
-                    engine={engine.engine}
-                    label={engine.badge}
-                    className="in-data-[slot=select-trigger]:hidden"
-                  />
-                  {engine.installed
-                    ? ""
-                    : ` (${t("managedEngines.installRequired")})`}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            <SelectItem value="auto">{t("managedEngines.default")}</SelectItem>
+            {engines.map((engine) => (
+              <SelectItem
+                key={engine.engine}
+                value={engine.engine}
+                disabled={!!engine.unsupported_reason}
+              >
+                {nameOf(engine)}
+                <EngineStageBadge
+                  engine={engine.engine}
+                  label={engine.badge}
+                  className="in-data-[slot=select-trigger]:hidden"
+                />
+                {engine.installed
+                  ? ""
+                  : ` (${t("managedEngines.installRequired")})`}
+              </SelectItem>
+            ))}
+          </RunSettingsSelect>
         )}
       </div>
       {showInstallNotice && (
@@ -682,25 +670,20 @@ export function InferenceEnginePicker({
       {selected && !needsFallback && (
         <>
           {gpuPickable && selected.uses_selected_gpus !== false && devices && devices.length > 0 && (
-            <div
-              role="group"
-              aria-label={t("managedEngines.gpu")}
-              className="space-y-2"
+            <AdvancedGroup
+              title={t("managedEngines.gpu")}
+              hint={t("managedEngines.gpuHelp")}
             >
-              <span className="text-ui-13">{t("managedEngines.gpu")}</span>
-              <p className="text-ui-12 text-muted-foreground">
-                {t("managedEngines.gpuHelp")}
-              </p>
               {devices.map((device) => {
                 const checked = selectedGpuIds.includes(device.index);
                 return (
                   <label
                     key={device.index}
-                    className="flex items-center justify-between gap-3 text-ui-12"
+                    className={ROW_CLASS}
                   >
-                    <span className="min-w-0">
+                    <RunSettingsLabel>
                       {device.index}: {device.name}
-                    </span>
+                    </RunSettingsLabel>
                     <Switch
                       className="shrink-0"
                       aria-label={`GPU ${device.index}: ${device.name}`}
@@ -720,7 +703,7 @@ export function InferenceEnginePicker({
                   </label>
                 );
               })}
-            </div>
+            </AdvancedGroup>
           )}
           {selected.run_options && (
             <EngineRunOptions

@@ -18,6 +18,10 @@ const panel = readFileSync(
   "utf8",
 );
 const panelCode = panel.replace(/\s+/g, " ");
+const sharedControls = readFileSync(
+  path.join(here, "../src/features/model-picker/components/run-settings-controls.tsx"),
+  "utf8",
+).replace(/\s+/g, " ");
 
 test("the far-right slider position is Auto, a full bar", () => {
   assert.match(
@@ -129,7 +133,11 @@ test("once a number is set, the far right is the real maximum and only reset ret
   );
   assert.match(
     panelCode,
-    /const reset = isAuto \? null : \( <button type="button" onClick=\{\(\) => onChange\(0\)\}[^>]*aria-label=\{t\("modelConfigPage\.context\.resetAria"\)\}/,
+    /const reset = isAuto \? null : \( <RunSettingsReset onReset=\{\(\) => onChange\(0\)\} label=\{t\("modelConfigPage\.context\.resetAria"\)\}/,
+  );
+  assert.match(
+    sharedControls,
+    /<button type="button" onClick=\{onReset\}[^>]*aria-label=\{label\}/,
   );
   assert.equal(enText("modelConfigPage.context.resetAria"), "Reset context to Auto");
 });
