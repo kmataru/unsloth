@@ -1091,14 +1091,26 @@ def _openai_stream_error_sse_bytes(error: dict) -> bytes:
     return _openai_stream_error_sse(error).encode("utf-8")
 
 
-def _openai_passthrough_error(status_code, text) -> "HTTPException":
+def _openai_passthrough_error(status_code, text, *, context_length = None) -> "HTTPException":
     """Non-200 passthrough error: overflows become 400 context_length_exceeded; grammar errors get
     advice."""
     if _classify_llama_generation_error(Exception(text)):
+        message = _friendly_error(Exception(text))
+        if message == "An internal error occurred":
+            window = (
+                f"the loaded model's {context_length:,}-token context window"
+                if context_length
+                else "the loaded model's context window"
+            )
+            message = (
+                f"The prompt or requested reply is too long for {window}. "
+                "Increase Context Length in Model settings, shorten the system or project "
+                "instructions, or reduce the requested reply length."
+            )
         return HTTPException(
             status_code = 400,
             detail = openai_error_body(
-                _friendly_error(Exception(text)),
+                message,
                 status = 400,
                 code = "context_length_exceeded",
                 param = "messages",

@@ -126,7 +126,9 @@ class ManagedToolTransport:
         ) as response:
             if response.status_code != 200:
                 await response.aread()
-                raise api._openai_passthrough_error(response.status_code, response.text)
+                raise api._openai_passthrough_error(
+                    response.status_code, response.text, context_length = self.engine.context
+                )
             lines = closing_response_lines(response)
             try:
                 async for line in lines:
@@ -550,7 +552,9 @@ async def managed_tool_chat(
                     json = request_body,
                 )
                 if response.status_code != 200:
-                    raise api._openai_passthrough_error(response.status_code, response.text)
+                    raise api._openai_passthrough_error(
+                        response.status_code, response.text, context_length = engine.context
+                    )
                 data = response.json()
                 if isinstance(data, dict) and "model" in data:
                     data["model"] = public
@@ -806,7 +810,9 @@ async def managed_engine_completions(request, current_subject, backend, body):
     if response.status_code != 200:
         await close()
         api.api_monitor.fail(monitor_id, response.text[:500])
-        raise api._openai_passthrough_error(response.status_code, response.text)
+        raise api._openai_passthrough_error(
+            response.status_code, response.text, context_length = engine.context
+        )
 
     if not stream:
         await close()

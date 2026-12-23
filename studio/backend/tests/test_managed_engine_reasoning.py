@@ -979,6 +979,22 @@ def test_managed_overflow_reports_the_window_without_copying_engine_details(mess
     assert "/private/path" not in detail["message"]
 
 
+def test_managed_overflow_with_an_unknown_message_still_explains_the_context_limit():
+    from routes import inference as api
+
+    error = api._openai_passthrough_error(
+        400,
+        json.dumps({"error": {"message": "Prompt exceeds context window: /private/path"}}),
+        context_length = 4096,
+    )
+    assert error.status_code == 400
+    detail = error.detail["error"]
+    assert detail["code"] == "context_length_exceeded"
+    assert "4,096-token context window" in detail["message"]
+    assert "project instructions" in detail["message"]
+    assert "/private/path" not in detail["message"]
+
+
 def test_a_continuation_count_prices_the_body_the_engine_receives(monkeypatch):
     from core.inference import managed_engine
 
